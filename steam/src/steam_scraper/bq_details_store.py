@@ -614,6 +614,9 @@ class BigQueryDetailsStore:
             buf.getbuffer().nbytes / 1024,
             self.details_staging_table_id,
         )
+        parquet_options = bigquery.ParquetOptions()
+        parquet_options.enable_list_inference = True
+
         load_job = self._client.load_table_from_file(
             buf,
             self.details_staging_table_id,
@@ -621,6 +624,7 @@ class BigQueryDetailsStore:
                 source_format=bigquery.SourceFormat.PARQUET,
                 write_disposition=bigquery.WriteDisposition.WRITE_TRUNCATE,
                 schema=_DETAILS_STAGING_BQ_SCHEMA,
+                parquet_options=parquet_options,
             ),
             location=self._location,
         )

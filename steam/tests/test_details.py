@@ -14,6 +14,7 @@ import pyarrow.parquet as pq
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from steam_scraper.bq_details_store import (
+    BigQueryDetailsStore,
     DetailsFlushStats,
     build_clear_refresh_flags_sql,
     build_details_merge_sql,
@@ -235,6 +236,22 @@ class TestDetailsBigQueryAndSync(unittest.TestCase):
         self.assertIn("MERGE `p.d.det` AS T", merge_sql)
         clear_sql = build_clear_refresh_flags_sql("p.d.apps", "p.d.stg")
         self.assertIn("SET needs_detail_refresh = FALSE", clear_sql)
+
+    def test_flush_details_enables_parquet_list_inference(self) -> None:
+        mock_bq = MagicMock()
+        mock_load_job = MagicMock()
+        mock_bq.load_table_from_file.return_value = mock_load_job
+        mock_query_job = MagicMock()
+        mock_query_job.dml_stats.inserted_row_count = 1
+        mock_query_job.dml_stats.updated_row_count = 1
+        mock_bq.query.return_value = mock_query_job
+
+        store = BigQueryDetailsStore(project_id="p", dataset="d", client=mock_bq)
+        store.flush_details([parse_store_item(_SAMPLE_ITEM)], datetime(2026, 12, 12, tzinfo=timezone.utc))
+
+        job_config = mock_bq.load_table_from_file.call_args.kwargs["job_config"]
+        self.assertIsNotNone(job_config.parquet_options)
+        self.assertTrue(job_config.parquet_options.enable_list_inference)
 
     def test_chunked_flush_enriches_and_records_run(self) -> None:
         fixed_now = datetime(2026, 12, 12, 12, 0, 0, tzinfo=timezone.utc)
