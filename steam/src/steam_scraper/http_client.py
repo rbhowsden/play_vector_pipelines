@@ -1,0 +1,169 @@
+"""Reusable Steam Web API HTTP client with key redaction, pacing, and backoff."""
+
+from __future__ import annotations
+
+import logging
+import random
+import re
+import time
+from collections.abc import Callable
+from typing import Any
+
+import requests
+
+logger = logging.getLogger(__name__)
+
+_KEY_QUERY_RE = re.compile(r"([?&]key=)([^&\s'\"]+)", re.IGNORECASE)
+_RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
+
+
+def redact_secrets(text: str, secret: str | None = None) -> str:
+    """Mask Steam Web API keys in URLs or exception messages before logging."""
+    redacted = _KEY_QUERY_RE.sub(r"\1REDACTED", text)
+    if secret:
+        redacted = redacted.replace(secret, "REDACTED")
+    return redacted
+
+
+class SteamApiError(RuntimeError):
+    """Raised when a Steam Web API request fails after retries or with a non-retryable status."""
+
+    def __init__(self, message: str, *, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
+class SteamHttpClient:
+    """HTTP client for `api.steampowered.com` with polite pacing and 429/5xx retries."""
+
+    def __init__(
+        self,
+        api_key: str,
+        *,
+        min_interval_seconds: float = 1.0,
+        timeout_seconds: float = 30.0,
+        max_retries: int = 5,
+        base_backoff_seconds: float = 2.0,
+        session: requests.Session | None = None,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        clock_fn: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._api_key = api_key
+        self._min_interval = min_interval_seconds
+        self._timeout = timeout_seconds
+        self._max_retries = max_retries
+        self._base_backoff = base_backoff_seconds
+        self._owns_session = session is None
+        self._session = session or requests.Session()
+        self._session.headers.setdefault("User-Agent", "steam-catalog-sync/0.1")
+        self._sleep = sleep_fn
+        self._clock = clock_fn
+        self._last_request_at: float | None = None
+
+    def __enter__(self) -> SteamHttpClient:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        if self._owns_session:
+            self._session.close()
+
+    def _pace(self) -> None:
+        if self._min_interval <= 0 or self._last_request_at is None:
+            return
+        elapsed = self._clock() - self._last_request_at
+        remaining = self._min_interval - elapsed
+        if remaining > 0:
+            self._sleep(remaining)
+
+    def _backoff_seconds(self, attempt: int, retry_after_header: str | None = None) -> float:
+        if retry_after_header:
+            try:
+                parsed = float(retry_after_header)
+                if parsed > 0:
+                    return parsed
+            except ValueError:
+                pass
+        exp_delay = self._base_backoff * (2**attempt)
+        jitter = random.uniform(0.0, 0.5)
+        return exp_delay + jitter
+
+    def get_json(
+        self,
+        url: str,
+        params: dict[str, Any] | None = None,
+        *,
+        include_key: bool = True,
+    ) -> dict[str, Any]:
+        """Perform a GET request and return the parsed JSON payload."""
+        query = dict(params or {})
+        if include_key:
+            query["key"] = self._api_key
+
+        last_error: Exception | None = None
+        for attempt in range(self._max_retries + 1):
+            self._pace()
+            self._last_request_at = self._clock()
+            try:
+                resp = self._session.get(url, params=query, timeout=self._timeout)
+            except requests.RequestException as exc:
+                last_error = exc
+                safe_err = redact_secrets(str(exc), self._api_key)
+                if attempt >= self._max_retries:
+                    raise SteamApiError(
+                        f"Steam API network error after {attempt + 1} attempts: {safe_err}"
+                    ) from None
+                delay = self._backoff_seconds(attempt)
+                logger.warning(
+                    "Steam API network error (attempt %d/%d): %s; retrying in %.1fs",
+                    attempt + 1,
+                    self._max_retries + 1,
+                    safe_err,
+                    delay,
+                )
+                self._sleep(delay)
+                continue
+
+            if resp.status_code == 200:
+                try:
+                    data = resp.json()
+                except ValueError as exc:
+                    raise SteamApiError(
+                        f"Steam API returned invalid JSON from {url}: {exc}",
+                        status_code=resp.status_code,
+                    ) from None
+                if not isinstance(data, dict):
+                    raise SteamApiError(
+                        f"Expected JSON object from {url}, got {type(data).__name__}",
+                        status_code=resp.status_code,
+                    )
+                return data
+
+            if resp.status_code in _RETRYABLE_STATUS_CODES and attempt < self._max_retries:
+                delay = self._backoff_seconds(attempt, resp.headers.get("Retry-After"))
+                logger.warning(
+                    "Steam API HTTP %d from %s (attempt %d/%d); retrying in %.1fs",
+                    resp.status_code,
+                    url,
+                    attempt + 1,
+                    self._max_retries + 1,
+                    delay,
+                )
+                self._sleep(delay)
+                continue
+
+            snippet = redact_secrets(resp.text[:300].strip(), self._api_key)
+            if resp.status_code == 403:
+                raise SteamApiError(
+                    "Steam API returned HTTP 403 Forbidden (check STEAM_API_KEY validity).",
+                    status_code=403,
+                )
+            raise SteamApiError(
+                f"Steam API returned HTTP {resp.status_code} from {url}: {snippet}",
+                status_code=resp.status_code,
+            )
+
+        safe_err = redact_secrets(str(last_error), self._api_key)
+        raise SteamApiError(f"Steam API request failed: {safe_err}")

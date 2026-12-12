@@ -1,0 +1,21 @@
+# Secrets & local config
+.env
+*.json.key
+*credentials*.json
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+*.egg-info/
+dist/
+build/
+
+# Local scratch / data exports
+samples/
+*.parquet
+*.db
+*.sqlite
+*.log
