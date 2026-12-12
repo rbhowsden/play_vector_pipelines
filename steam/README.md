@@ -1,62 +1,59 @@
 # Steam Catalog → BigQuery Pipeline
 
-Clean, daily-cadence pipeline for syncing Steam App IDs from `IStoreService/GetAppList/v1` into BigQuery using free Parquet batch loads and idempotent `MERGE` upserts.
+Clean, daily-cadence pipeline for syncing the full Steam game catalog, store metadata, image/screenshot URLs, and change history into BigQuery—ready to run locally or serverless on **GCP Cloud Run Jobs + Cloud Scheduler**.
 
-## How Daily Sync Works
+## Pipeline Stages (`run_daily_pipeline.py`)
 
-1. **First run (automatic backfill):** Sees no prior successful watermark in `pipeline_runs`, fetches all Steam games (~3–4 paginated API calls), batch-loads them via Parquet into `steam_apps_staging`, and `MERGE`s them into `steam_apps`.
-2. **Every daily run after that (incremental):** Reads the last `SUCCESS` watermark from `pipeline_runs`, subtracts a 1-hour overlap (`STEAM_LOOKBACK_SECONDS=3600`) to protect against clock skew, and queries `GetAppList(if_modified_since=...)` (typically 1 API call).
-3. **Ready for metadata enrichment:** New apps and any app whose `name`, `last_modified_unix`, or `price_change_number` changed are automatically flagged `needs_detail_refresh = TRUE` so a downstream `IStoreBrowseService/GetItems` job knows exactly which apps to fetch next.
+1. **App ID Discovery (`IStoreService/GetAppList/v1`)**
+   * First run performs a full backfill; daily runs fetch incrementally using `last_watermark - 3600s` (1-hour overlap buffer).
+   * Loads Parquet into `steam_apps_staging` and runs an idempotent `MERGE` into `steam_apps`, flagging new/modified apps with `needs_detail_refresh = TRUE`.
+2. **Reference Lookups (`GetTagList` & `GetStoreCategories`)**
+   * Refreshes `steam_tags` (~446 tags) and `steam_categories` (~72 categories) in 2 API calls.
+3. **Chunked Metadata & Change History (`IStoreBrowseService/GetItems/v1`)**
+   * Batches 100 App IDs per Steam API call and flushes every 2,500 apps to BigQuery so large backfills are constant-memory and 100% resumable.
+   * Writes latest state into `steam_app_details`, appends a row to `steam_app_details_history` **only when `content_hash` changes**, and resets `needs_detail_refresh = FALSE`.
+   * Rolling freshness (`--refresh-stale-days 30 --details-limit 10000`) automatically keeps review counts, pricing, and discounts fresh across all 200k+ games on a 30-day cycle after the initial backfill.
 
-## BigQuery Tables (Auto-Created)
+## BigQuery Tables (Auto-Created in `{GCP_PROJECT_ID}.{BQ_DATASET}`)
 
-| Table | Purpose |
-| :--- | :--- |
-| `steam_apps` | Master App ID registry, clustered by `appid`, with `first_seen_at`, `last_synced_at`, and `needs_detail_refresh`. |
-| `steam_apps_staging` | Ephemeral Parquet batch-load staging table (`WRITE_TRUNCATE` each run). |
-| `pipeline_runs` | Run audit log + incremental watermark store (appended via free Parquet batch load). |
+| Table | Partition / Cluster | Purpose |
+| :--- | :--- | :--- |
+| `steam_apps` | Clustered by `appid` | Master App ID registry with `first_seen_at`, `last_synced_at`, and `needs_detail_refresh`. |
+| `steam_apps_staging` | — | Ephemeral staging table (`WRITE_TRUNCATE` Parquet batch load). |
+| `steam_tags` | — | Tag ID → tag name lookup table. |
+| `steam_categories` | — | Store category ID → display name lookup table. |
+| `steam_app_details` | Clustered by `appid` | Latest full store metadata per app (descriptions, weighted tags, prices, release dates, review stats, pre-resolved cover/screenshot/trailer CDN URLs, `raw_json`). |
+| `steam_app_details_staging` | — | Ephemeral staging table for chunked detail flushes. |
+| `steam_app_details_history` | Partitioned by `DATE(snapshot_at)`, clustered by `appid` | Append-only change history for point-in-time ML features (only writes when `content_hash` changes). |
+| `pipeline_runs` | — | Audit log and incremental watermark store. |
 
-## Setup
-
-### 1. Create `.env`
-Copy `.env.example` to `.env` and fill in your Steam Web API key and GCP project:
+## Local Setup & Commands
 
 ```powershell
+# 1. Configure .env
 Copy-Item .env.example .env
-```
 
-Required variables:
-- `STEAM_API_KEY` — from https://steamcommunity.com/dev/apikey
-- `GCP_PROJECT_ID` — your Google Cloud project ID
-- `BQ_DATASET` — BigQuery dataset name (defaults to `steam_raw`, auto-created if missing)
-
-### 2. Authenticate to BigQuery
-Locally, authenticate Application Default Credentials once:
-
-```powershell
+# 2. Authenticate BigQuery locally
 gcloud auth application-default login
-```
 
-*(Alternatively, set `GOOGLE_APPLICATION_CREDENTIALS` in `.env` to a service account JSON key with BigQuery Data Editor + BigQuery Job User roles. On Cloud Run Jobs / GCE VMs, IAM handles auth automatically with no key file.)*
-
-### 3. Test & Run
-
-```powershell
-# 1. Dry-run 1 page from Steam (verifies STEAM_API_KEY without touching BigQuery)
-python run_applist_sync.py --dry-run --max-pages 1
-
-# 2. Initial full sync into BigQuery (auto-detects first run)
+# 3. Run individual stages or the full daily pipeline
 python run_applist_sync.py
+python run_details_sync.py --limit 500
+python run_daily_pipeline.py --details-limit 10000 --refresh-stale-days 30
 
-# 3. Daily incremental sync (exact same command!)
-python run_applist_sync.py
-
-# Force a full refresh anytime (e.g. monthly sanity check)
-python run_applist_sync.py --full
-```
-
-## Running Tests
-
-```powershell
+# Run unit tests
 python -m unittest discover -s tests -v
+```
+
+## Automated Daily Deployment (GCP Cloud Run Jobs + Cloud Scheduler)
+
+Deploys the containerized pipeline into GCP using **Secret Manager** (for `STEAM_API_KEY`), a least-privilege service account, a **Cloud Run Job**, and a daily **Cloud Scheduler** trigger (fits inside GCP's free tiers):
+
+```powershell
+.\deploy\deploy_cloud_run.ps1 -ProjectId play-vector -Region us-central1
+```
+
+To run a manual execution immediately after deploying:
+```powershell
+gcloud run jobs execute steam-daily-sync --region us-central1 --project play-vector --wait
 ```

@@ -31,6 +31,10 @@ class Settings:
     include_software: bool
     include_videos: bool
     include_hardware: bool
+    details_batch_size: int = 100
+    details_flush_size: int = 2500
+    details_language: str = "english"
+    details_country_code: str = "US"
 
     @property
     def bq_dataset_id(self) -> str:
@@ -68,9 +72,17 @@ class Settings:
         request_interval = float(os.getenv("STEAM_REQUEST_INTERVAL_SECONDS", "1.0"))
         lookback_seconds = int(os.getenv("STEAM_LOOKBACK_SECONDS", "3600"))
         page_size = int(os.getenv("STEAM_APPLIST_PAGE_SIZE", "50000"))
+        details_batch_size = int(os.getenv("STEAM_DETAILS_BATCH_SIZE", "100"))
+        details_flush_size = int(os.getenv("STEAM_DETAILS_FLUSH_SIZE", "2500"))
+        details_language = os.getenv("STEAM_LANGUAGE", "english").strip() or "english"
+        details_country_code = os.getenv("STEAM_COUNTRY_CODE", "US").strip() or "US"
 
         if not (1 <= page_size <= 50000):
             raise ValueError("STEAM_APPLIST_PAGE_SIZE must be between 1 and 50000.")
+        if not (1 <= details_batch_size <= 200):
+            raise ValueError("STEAM_DETAILS_BATCH_SIZE must be between 1 and 200.")
+        if details_flush_size < 1:
+            raise ValueError("STEAM_DETAILS_FLUSH_SIZE must be >= 1.")
         if request_interval < 0:
             raise ValueError("STEAM_REQUEST_INTERVAL_SECONDS must be >= 0.")
         if lookback_seconds < 0:
@@ -89,4 +101,8 @@ class Settings:
             include_software=_parse_bool(os.getenv("STEAM_INCLUDE_SOFTWARE"), False),
             include_videos=_parse_bool(os.getenv("STEAM_INCLUDE_VIDEOS"), False),
             include_hardware=_parse_bool(os.getenv("STEAM_INCLUDE_HARDWARE"), False),
+            details_batch_size=details_batch_size,
+            details_flush_size=details_flush_size,
+            details_language=details_language,
+            details_country_code=details_country_code,
         )
