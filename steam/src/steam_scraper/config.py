@@ -35,6 +35,9 @@ class Settings:
     details_flush_size: int = 2500
     details_language: str = "english"
     details_country_code: str = "US"
+    reviews_interval_seconds: float = 0.5
+    reviews_flush_size: int = 10000
+    reviews_overlap_seconds: int = 300
 
     @property
     def bq_dataset_id(self) -> str:
@@ -76,6 +79,9 @@ class Settings:
         details_flush_size = int(os.getenv("STEAM_DETAILS_FLUSH_SIZE", "2500"))
         details_language = os.getenv("STEAM_LANGUAGE", "english").strip() or "english"
         details_country_code = os.getenv("STEAM_COUNTRY_CODE", "US").strip() or "US"
+        reviews_interval = float(os.getenv("STEAM_REVIEWS_INTERVAL_SECONDS", "0.5"))
+        reviews_flush_size = int(os.getenv("STEAM_REVIEWS_FLUSH_SIZE", "10000"))
+        reviews_overlap_seconds = int(os.getenv("STEAM_REVIEWS_OVERLAP_SECONDS", "300"))
 
         if not (1 <= page_size <= 50000):
             raise ValueError("STEAM_APPLIST_PAGE_SIZE must be between 1 and 50000.")
@@ -85,6 +91,12 @@ class Settings:
             raise ValueError("STEAM_DETAILS_FLUSH_SIZE must be >= 1.")
         if request_interval < 0:
             raise ValueError("STEAM_REQUEST_INTERVAL_SECONDS must be >= 0.")
+        if reviews_interval < 0:
+            raise ValueError("STEAM_REVIEWS_INTERVAL_SECONDS must be >= 0.")
+        if reviews_flush_size < 1:
+            raise ValueError("STEAM_REVIEWS_FLUSH_SIZE must be >= 1.")
+        if reviews_overlap_seconds < 0:
+            raise ValueError("STEAM_REVIEWS_OVERLAP_SECONDS must be >= 0.")
         if lookback_seconds < 0:
             raise ValueError("STEAM_LOOKBACK_SECONDS must be >= 0.")
 
@@ -105,4 +117,7 @@ class Settings:
             details_flush_size=details_flush_size,
             details_language=details_language,
             details_country_code=details_country_code,
+            reviews_interval_seconds=reviews_interval,
+            reviews_flush_size=reviews_flush_size,
+            reviews_overlap_seconds=reviews_overlap_seconds,
         )

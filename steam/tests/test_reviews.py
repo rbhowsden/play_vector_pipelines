@@ -1,0 +1,343 @@
+"""Unit tests for Steam reviews client, two-table Parquet schemas, and two-track sync."""
+
+from __future__ import annotations
+
+import io
+import sys
+import unittest
+from datetime import datetime, timezone
+from pathlib import Path
+from unittest.mock import MagicMock
+
+import pyarrow.parquet as pq
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from steam_scraper.bq_reviews_store import (
+    AppReviewSyncState,
+    ReviewsFlushStats,
+    build_new_metrics_insert_sql,
+    build_reviews_merge_sql,
+    build_seed_state_sql,
+    dedupe_reviews,
+    reviews_to_core_arrow_table,
+    reviews_to_metrics_arrow_table,
+    states_to_arrow_table,
+)
+from steam_scraper.config import Settings
+from steam_scraper.reviews import ReviewPage, ReviewsClient, parse_review
+from steam_scraper.sync_reviews import run_reviews_sync
+
+_SAMPLE_RAW_REVIEW = {
+    "recommendationid": "243665517",
+    "author": {
+        "steamid": "76561198018193537",
+        "num_reviews": 37,
+        "playtime_forever": 535,
+        "playtime_last_two_weeks": 535,
+        "playtime_at_review": 505,
+        "last_played": 1797106588,
+    },
+    "language": "english",
+    "review": "Screw you, dad",
+    "timestamp_created": 1797104766,
+    "timestamp_updated": 1797104766,
+    "voted_up": True,
+    "votes_up": 4,
+    "votes_funny": 2,
+    "weighted_vote_score": 0.65,
+    "comment_count": 1,
+    "steam_purchase": True,
+    "received_for_free": False,
+    "written_during_early_access": False,
+    "primarily_steam_deck": True,
+    "refunded": True,
+}
+
+
+def _make_settings() -> Settings:
+    return Settings(
+        steam_api_key="SECRET_KEY",
+        gcp_project_id="play-vector",
+        bq_dataset="steam_raw",
+        bq_location="US",
+        request_interval_seconds=0.0,
+        lookback_seconds=3600,
+        applist_page_size=50000,
+        include_games=True,
+        include_dlc=False,
+        include_software=False,
+        include_videos=False,
+        include_hardware=False,
+        reviews_interval_seconds=0.0,
+        reviews_flush_size=100,
+        reviews_overlap_seconds=300,
+    )
+
+
+def _make_state(
+    appid: int,
+    *,
+    high_watermark: int | None = None,
+    backfill_cursor: str | None = None,
+    backfill_complete: bool = False,
+) -> AppReviewSyncState:
+    return AppReviewSyncState(
+        appid=appid,
+        tier="HOT",
+        catalog_review_count=1000,
+        last_synced_catalog_review_count=None,
+        high_watermark_updated_unix=high_watermark,
+        backfill_cursor=backfill_cursor,
+        backfill_floor_updated_unix=None,
+        backfill_complete=backfill_complete,
+        total_pages_fetched=0,
+        total_reviews_fetched=0,
+        last_incremental_at=None,
+        last_backfill_at=None,
+    )
+
+
+class TestReviewsClientAndSchemas(unittest.TestCase):
+    def test_parse_review_splits_core_and_metrics_fields(self) -> None:
+        rec = parse_review(1145360, _SAMPLE_RAW_REVIEW)
+        self.assertEqual(rec.recommendationid, "243665517")
+        self.assertEqual(rec.appid, 1145360)
+        self.assertEqual(rec.author_steamid, "76561198018193537")
+        self.assertTrue(rec.refunded)
+        self.assertTrue(rec.primarily_steam_deck)
+        self.assertEqual(rec.playtime_at_review, 505)
+        self.assertEqual(rec.votes_up, 4)
+        self.assertAlmostEqual(rec.weighted_vote_score or 0.0, 0.65)
+
+    def test_fetch_page_stops_on_repeating_cursor_or_empty_page(self) -> None:
+        http = MagicMock()
+        http.get_json.return_value = {
+            "response": {
+                "reviews": [_SAMPLE_RAW_REVIEW],
+                "cursor": "SAME_CURSOR",
+                "total_matching": 1,
+            }
+        }
+        client = ReviewsClient(http)
+        page = client.fetch_page(1145360, cursor="SAME_CURSOR")
+        self.assertEqual(len(page.reviews), 1)
+        self.assertIsNone(page.next_cursor)
+
+    def test_parquet_roundtrips_and_column_split(self) -> None:
+        now = datetime(2026, 12, 12, 12, 0, 0, tzinfo=timezone.utc)
+        rec_ok = parse_review(1145360, _SAMPLE_RAW_REVIEW)
+        rec_zero_ts = parse_review(
+            1145360,
+            dict(_SAMPLE_RAW_REVIEW, recommendationid="999", timestamp_created=0, timestamp_updated=0),
+        )
+
+        core = reviews_to_core_arrow_table([rec_ok, rec_zero_ts], now)
+        metrics = reviews_to_metrics_arrow_table([rec_ok, rec_zero_ts], now)
+        states = states_to_arrow_table([_make_state(1145360)], now)
+
+        # Verify requested table split: refunded in core, silent/live fields in metrics.
+        self.assertIn("refunded", core.column_names)
+        self.assertNotIn("votes_up", core.column_names)
+        self.assertNotIn("primarily_steam_deck", core.column_names)
+        self.assertIn("votes_up", metrics.column_names)
+        self.assertIn("primarily_steam_deck", metrics.column_names)
+        self.assertNotIn("refunded", metrics.column_names)
+
+        for tbl in (core, metrics, states):
+            buf = io.BytesIO()
+            pq.write_table(tbl, buf, compression="snappy")
+            buf.seek(0)
+            restored = pq.read_table(buf)
+            self.assertEqual(restored.num_rows, tbl.num_rows)
+
+    def test_dedupe_reviews_keeps_newest_updated(self) -> None:
+        r_old = parse_review(1145360, dict(_SAMPLE_RAW_REVIEW, review="old", timestamp_updated=100))
+        r_new = parse_review(1145360, dict(_SAMPLE_RAW_REVIEW, review="edited", timestamp_updated=200))
+        deduped = dedupe_reviews([r_old, r_new])
+        self.assertEqual(len(deduped), 1)
+        self.assertEqual(deduped[0].review, "edited")
+
+    def test_sql_builders_enforce_partition_pruning_and_new_only_metrics(self) -> None:
+        merge_sql = build_reviews_merge_sql("p.d.steam_reviews", "p.d.stg")
+        self.assertIn("@min_month_start", merge_sql)
+        self.assertIn("refunded = S.refunded", merge_sql)
+        metrics_sql = build_new_metrics_insert_sql("p.d.metrics", "p.d.mstg", "p.d.steam_reviews")
+        self.assertIn("WHERE T.recommendationid IS NULL", metrics_sql)
+        seed_sql = build_seed_state_sql("p.d.state", "p.d.details")
+        self.assertIn("THEN 'HOT'", seed_sql)
+
+
+class TestTwoTrackReviewsSync(unittest.TestCase):
+    def test_backfill_initializes_watermark_and_saves_cursor(self) -> None:
+        fixed_now = datetime(2026, 12, 12, 12, 0, 0, tzinfo=timezone.utc)
+        r1 = parse_review(1145360, dict(_SAMPLE_RAW_REVIEW, recommendationid="1", timestamp_updated=2000))
+        r2 = parse_review(1145360, dict(_SAMPLE_RAW_REVIEW, recommendationid="2", timestamp_updated=1500))
+        r3 = parse_review(1145360, dict(_SAMPLE_RAW_REVIEW, recommendationid="3", timestamp_updated=1000))
+
+        client = MagicMock()
+        client.fetch_page.side_effect = [
+            ReviewPage(1145360, [r1, r2], next_cursor="CUR_P2", total_matching=3),
+            ReviewPage(1145360, [r3], next_cursor=None, total_matching=3),
+        ]
+
+        state = _make_state(1145360)
+        store = MagicMock()
+        store.get_backfill_candidates.return_value = [state]
+        store.flush_backfill_chunk.side_effect = lambda revs, sts, scraped_at, skip_metrics=False: ReviewsFlushStats(
+            reviews_inserted=len(revs),
+            reviews_updated=0,
+            metrics_inserted=0 if skip_metrics else len(revs),
+            states_updated=len(sts),
+        )
+        runs_store = MagicMock()
+
+        res = run_reviews_sync(
+            _make_settings(),
+            mode="backfill",
+            max_pages_per_app=5,
+            reviews_client=client,
+            reviews_store=store,
+            runs_store=runs_store,
+            now_fn=lambda: fixed_now,
+        )
+
+        self.assertEqual(res.api_calls, 2)
+        self.assertEqual(res.reviews_inserted, 3)
+        self.assertEqual(res.apps_completed_backfill, 1)
+        self.assertEqual(state.high_watermark_updated_unix, 2000)
+        self.assertTrue(state.backfill_complete)
+        self.assertIsNone(state.backfill_cursor)
+
+    def test_backfill_respects_max_pages_per_app_across_multiple_apps(self) -> None:
+        fixed_now = datetime(2026, 12, 12, 12, 0, 0, tzinfo=timezone.utc)
+        r1 = parse_review(10, dict(_SAMPLE_RAW_REVIEW, recommendationid="1", timestamp_updated=2000))
+        r2 = parse_review(20, dict(_SAMPLE_RAW_REVIEW, recommendationid="2", timestamp_updated=3000))
+
+        client = MagicMock()
+        client.fetch_page.side_effect = [
+            ReviewPage(10, [r1], next_cursor="CUR_10_P2", total_matching=500),
+            ReviewPage(20, [r2], next_cursor="CUR_20_P2", total_matching=500),
+        ]
+
+        s1 = _make_state(10)
+        s2 = _make_state(20)
+        store = MagicMock()
+        store.get_backfill_candidates.return_value = [s1, s2]
+        store.flush_backfill_chunk.side_effect = (
+            lambda revs, sts, scraped_at, skip_metrics=False: ReviewsFlushStats(len(revs), 0, len(revs), len(sts))
+        )
+        runs_store = MagicMock()
+
+        res = run_reviews_sync(
+            _make_settings(),
+            mode="backfill",
+            max_pages_per_app=1,
+            max_calls=4,
+            reviews_client=client,
+            reviews_store=store,
+            runs_store=runs_store,
+            now_fn=lambda: fixed_now,
+        )
+
+        self.assertEqual(res.apps_touched, 2)
+        self.assertEqual(res.api_calls, 2)
+        self.assertEqual(s1.backfill_cursor, "CUR_10_P2")
+        self.assertEqual(s2.backfill_cursor, "CUR_20_P2")
+
+    def test_incremental_stops_at_overlap_cutoff_and_advances_watermark(self) -> None:
+        fixed_now = datetime(2026, 12, 12, 12, 0, 0, tzinfo=timezone.utc)
+        # Watermark is 10000, overlap is 300 -> cutoff is 9700.
+        r_new = parse_review(1145360, dict(_SAMPLE_RAW_REVIEW, recommendationid="10", timestamp_updated=10500))
+        r_overlap = parse_review(1145360, dict(_SAMPLE_RAW_REVIEW, recommendationid="9", timestamp_updated=9800))
+        r_old = parse_review(1145360, dict(_SAMPLE_RAW_REVIEW, recommendationid="8", timestamp_updated=9500))
+
+        client = MagicMock()
+        client.fetch_page.return_value = ReviewPage(
+            1145360, [r_new, r_overlap, r_old], next_cursor="SHOULD_NOT_FETCH", total_matching=3
+        )
+
+        state = _make_state(1145360, high_watermark=10000)
+        store = MagicMock()
+        store.get_due_incremental_apps.return_value = [state]
+        store.flush_incremental_chunk.side_effect = (
+            lambda revs, sts, scraped_at, skip_metrics=False: ReviewsFlushStats(
+                reviews_inserted=len(revs),
+                reviews_updated=0,
+                metrics_inserted=len(revs),
+                states_updated=len(sts),
+            )
+        )
+        runs_store = MagicMock()
+
+        res = run_reviews_sync(
+            _make_settings(),
+            mode="incremental",
+            reviews_client=client,
+            reviews_store=store,
+            runs_store=runs_store,
+            now_fn=lambda: fixed_now,
+        )
+
+        self.assertEqual(client.fetch_page.call_count, 1)
+        self.assertEqual(res.reviews_fetched, 2)  # r_old filtered out (< 9700)
+        self.assertEqual(state.high_watermark_updated_unix, 10500)
+
+    def test_keyboard_interrupt_flushes_buffered_work_cleanly(self) -> None:
+        fixed_now = datetime(2026, 12, 12, 12, 0, 0, tzinfo=timezone.utc)
+        r1 = parse_review(10, dict(_SAMPLE_RAW_REVIEW, recommendationid="1", timestamp_updated=5000))
+
+        client = MagicMock()
+        client.fetch_page.side_effect = [
+            ReviewPage(10, [r1], next_cursor=None, total_matching=1),
+            KeyboardInterrupt(),
+        ]
+
+        s1 = _make_state(10)
+        s2 = _make_state(20)
+        store = MagicMock()
+        store.get_backfill_candidates.return_value = [s1, s2]
+        store.flush_backfill_chunk.return_value = ReviewsFlushStats(1, 0, 1, 1)
+        runs_store = MagicMock()
+
+        res = run_reviews_sync(
+            _make_settings(),
+            mode="backfill",
+            reviews_client=client,
+            reviews_store=store,
+            runs_store=runs_store,
+            now_fn=lambda: fixed_now,
+        )
+
+        self.assertTrue(res.interrupted)
+        self.assertEqual(res.reviews_inserted, 1)
+        store.flush_backfill_chunk.assert_called_once()
+        recorded = runs_store.record_run.call_args[0][0]
+        self.assertEqual(recorded.status, "INTERRUPTED")
+
+    def test_skip_metrics_flag_propagates_to_store(self) -> None:
+        fixed_now = datetime(2026, 12, 12, 12, 0, 0, tzinfo=timezone.utc)
+        r1 = parse_review(10, dict(_SAMPLE_RAW_REVIEW, recommendationid="1", timestamp_updated=5000))
+        client = MagicMock()
+        client.fetch_page.return_value = ReviewPage(10, [r1], next_cursor=None, total_matching=1)
+        store = MagicMock()
+        store.get_backfill_candidates.return_value = [_make_state(10)]
+        store.flush_backfill_chunk.return_value = ReviewsFlushStats(1, 0, 0, 1)
+        runs_store = MagicMock()
+
+        run_reviews_sync(
+            _make_settings(),
+            mode="backfill",
+            skip_metrics=True,
+            reviews_client=client,
+            reviews_store=store,
+            runs_store=runs_store,
+            now_fn=lambda: fixed_now,
+        )
+
+        store.ensure_tables.assert_called_once_with(skip_metrics=True)
+        self.assertTrue(store.flush_backfill_chunk.call_args.kwargs["skip_metrics"])
+
+
+if __name__ == "__main__":
+    unittest.main()

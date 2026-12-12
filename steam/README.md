@@ -25,6 +25,9 @@ Clean, daily-cadence pipeline for syncing the full Steam game catalog, store met
 | `steam_app_details` | Clustered by `appid` | Latest full store metadata per app (descriptions, weighted tags, prices, release dates, review stats, pre-resolved cover/screenshot/trailer CDN URLs, `raw_json`). |
 | `steam_app_details_staging` | — | Ephemeral staging table for chunked detail flushes. |
 | `steam_app_details_history` | Partitioned by `DATE(snapshot_at)`, clustered by `appid` | Append-only change history for point-in-time ML features (only writes when `content_hash` changes). |
+| `steam_reviews` | Partitioned by `MONTH(timestamp_created)`, clustered by `appid, author_steamid, recommendationid` | Core review table (text, `voted_up`, `refunded`, `playtime_at_review`, timestamps). Only table updated on daily syncs. |
+| `steam_review_metrics` | Partitioned by `MONTH(timestamp_created)`, clustered by `appid, recommendationid` | Disposable query-time signals (`votes_up`, `votes_funny`, `weighted_vote_score`, `comment_count`, `primarily_steam_deck`, live `author_*` stats). Captured once on first insert; safe to `DROP` anytime (pass `--skip-metrics`). |
+| `review_sync_state` | Clustered by `appid` | Per-game two-track state (`high_watermark_updated_unix`, `backfill_cursor`, `backfill_complete`, velocity `tier`). |
 | `pipeline_runs` | — | Audit log and incremental watermark store. |
 
 ## Local Setup & Commands
@@ -36,10 +39,20 @@ Copy-Item .env.example .env
 # 2. Authenticate BigQuery locally
 gcloud auth application-default login
 
-# 3. Run individual stages or the full daily pipeline
+# 3. Catalog + Metadata commands
 python run_applist_sync.py
 python run_details_sync.py --limit 500
 python run_daily_pipeline.py --details-limit 10000 --refresh-stale-days 30
+
+# 4. Reviews backfill (run locally against BigQuery state tables; Ctrl+C flushes cleanly!)
+# Round 1: Breadth-first 5 pages (500 reviews/game) across games with >= 100 reviews
+python run_reviews_sync.py --mode backfill --min-reviews 100 --max-pages-per-app 5 --max-calls 5000
+
+# Daily incremental updates for already-initialized games (updates ONLY core steam_reviews)
+python run_reviews_sync.py --mode incremental --max-calls 5000
+
+# Both tracks together (incremental first, remaining budget spent on backfill)
+python run_reviews_sync.py --mode both --max-calls 10000 --max-pages-per-app 10
 
 # Run unit tests
 python -m unittest discover -s tests -v
@@ -47,10 +60,14 @@ python -m unittest discover -s tests -v
 
 ## Automated Daily Deployment (GCP Cloud Run Jobs + Cloud Scheduler)
 
-Deploys the containerized pipeline into GCP using **Secret Manager** (for `STEAM_API_KEY`), a least-privilege service account, a **Cloud Run Job**, and a daily **Cloud Scheduler** trigger (fits inside GCP's free tiers):
+Deploys the containerized pipelines into GCP using **Secret Manager** (for `STEAM_API_KEY`), a least-privilege service account, **Cloud Run Jobs**, and daily **Cloud Scheduler** triggers:
 
 ```powershell
+# Catalog & game metadata daily job (04:00 America/Los_Angeles)
 .\deploy\deploy_cloud_run.ps1 -ProjectId play-vector -Region us-central1
+
+# Reviews daily incremental + steady backfill job (05:00 America/Los_Angeles)
+.\deploy\deploy_reviews_cloud_run.ps1 -ProjectId play-vector -Region us-central1
 ```
 
 To run a manual execution immediately after deploying:
