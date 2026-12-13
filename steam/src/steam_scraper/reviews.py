@@ -18,6 +18,11 @@ FILTER_RECENT = 1
 FILTER_UPDATED = 2
 FILTER_FUNNY = 3
 
+# EUserReviewsPurchaseType (verified live: 0 = Steam paid only, 1 = All including F2P & keys, 2 = Non-Steam/F2P)
+PURCHASE_TYPE_STEAM_ONLY = 0
+PURCHASE_TYPE_ALL = 1
+PURCHASE_TYPE_NON_STEAM = 2
+
 
 @dataclass(frozen=True)
 class ReviewRecord:
@@ -132,12 +137,14 @@ class ReviewsClient:
         *,
         languages: Sequence[str] = ("all",),
         num_per_page: int = 100,
+        purchase_type: int = PURCHASE_TYPE_ALL,
     ) -> None:
         if not (1 <= num_per_page <= 100):
             raise ValueError("num_per_page must be between 1 and 100.")
         self._http = http_client
         self._languages = list(languages)
         self._num_per_page = num_per_page
+        self._purchase_type = int(purchase_type)
 
     def fetch_page(
         self,
@@ -146,11 +153,13 @@ class ReviewsClient:
         cursor: str = "*",
         filter_mode: int = FILTER_UPDATED,
         num_per_page: int | None = None,
+        purchase_type: int | None = None,
     ) -> ReviewPage:
         """Fetch one page of reviews (up to 100) for a single App ID."""
         payload = {
             "appid": int(appid),
             "filter": int(filter_mode),
+            "purchase_type": self._purchase_type if purchase_type is None else int(purchase_type),
             "languages": self._languages,
             "num_per_page": int(num_per_page or self._num_per_page),
             "cursor": cursor or "*",

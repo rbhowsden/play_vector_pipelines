@@ -71,6 +71,57 @@ class _Budget:
         self.calls_made += 1
 
 
+class _ProgressReporter:
+    """Lightweight periodic progress logger (default every 5 minutes)."""
+
+    def __init__(
+        self,
+        *,
+        interval_seconds: float,
+        max_calls: int | None,
+        clock_fn: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._interval = interval_seconds
+        self._max_calls = max_calls
+        self._clock = clock_fn
+        self._start = clock_fn()
+        self._last_report = self._start
+
+    def maybe_log(
+        self,
+        *,
+        calls: int,
+        apps_touched: int,
+        apps_completed: int,
+        reviews_fetched: int,
+        reviews_inserted: int,
+        force: bool = False,
+    ) -> None:
+        now = self._clock()
+        if not force and (self._interval <= 0 or (now - self._last_report) < self._interval):
+            return
+        self._last_report = now
+        elapsed_s = max(0.001, now - self._start)
+        rate = calls / elapsed_s
+        calls_str = f"{calls}/{self._max_calls}" if self._max_calls else str(calls)
+        eta_str = ""
+        if self._max_calls and rate > 0 and calls < self._max_calls:
+            eta_min = (self._max_calls - calls) / rate / 60.0
+            eta_str = f" | eta={eta_min:.1f}m"
+        logger.info(
+            "[PROGRESS] elapsed=%.1fm | calls=%s (%.2f/s) | apps=%d (completed=%d) | "
+            "reviews_fetched=%d | bq_inserted=%d%s",
+            elapsed_s / 60.0,
+            calls_str,
+            rate,
+            apps_touched,
+            apps_completed,
+            reviews_fetched,
+            reviews_inserted,
+            eta_str,
+        )
+
+
 def _utc_now(now_fn: Callable[[], datetime]) -> datetime:
     dt = now_fn()
     if dt.tzinfo is None:
@@ -85,6 +136,8 @@ def run_reviews_sync(
     max_calls: int | None = None,
     max_minutes: float | None = None,
     max_pages_per_app: int | None = None,
+    target_pages_per_app: int | None = None,
+    progress_interval_seconds: float = 300.0,
     app_limit: int = 5000,
     min_reviews: int = 1,
     max_reviews: int | None = None,
@@ -108,9 +161,16 @@ def run_reviews_sync(
     run_id = uuid.uuid4().hex
     started_at = _utc_now(now_fn)
     budget = _Budget(max_calls=max_calls, max_minutes=max_minutes, clock_fn=clock_fn)
+    progress = _ProgressReporter(
+        interval_seconds=progress_interval_seconds,
+        max_calls=max_calls,
+        clock_fn=clock_fn,
+    )
 
     bq_reviews: BigQueryReviewsStore | None = None
     bq_runs: BigQueryAppStore | None = None
+    reviews_before = 0
+    metrics_before: int | None = None
 
     if not dry_run:
         bq_reviews = reviews_store or BigQueryReviewsStore(
@@ -127,6 +187,7 @@ def run_reviews_sync(
         bq_reviews.ensure_tables(skip_metrics=skip_metrics)
         if not skip_state_seed and explicit_appids is None:
             bq_reviews.sync_state_from_catalog()
+        reviews_before, metrics_before = bq_reviews.get_table_row_counts(skip_metrics=skip_metrics)
 
     owns_http = reviews_client is None
     http_client: SteamHttpClient | None = None
@@ -157,13 +218,14 @@ def run_reviews_sync(
 
         logger.info(
             "Starting %s run_id=%s mode=%s max_calls=%s max_minutes=%s max_pages_per_app=%s "
-            "flush_size=%d skip_metrics=%s dry_run=%s",
+            "target_pages_per_app=%s flush_size=%d skip_metrics=%s dry_run=%s",
             PIPELINE_NAME,
             run_id,
             mode,
             max_calls,
             max_minutes,
             max_pages_per_app,
+            target_pages_per_app,
             settings.reviews_flush_size,
             skip_metrics,
             dry_run,
@@ -287,142 +349,192 @@ def run_reviews_sync(
         # Track B: Resumable Historical Backfill (`filter=2`, backfill_cursor)
         # ------------------------------------------------------------------
         if mode in {"backfill", "both"} and not interrupted and not budget.exhausted():
-            if dry_run:
-                bf_candidates = [
-                    AppReviewSyncState(
-                        appid=a,
-                        tier="HOT",
-                        catalog_review_count=0,
-                        last_synced_catalog_review_count=None,
-                        high_watermark_updated_unix=None,
-                        backfill_cursor=None,
-                        backfill_floor_updated_unix=None,
-                        backfill_complete=False,
-                        total_pages_fetched=0,
-                        total_reviews_fetched=0,
-                        last_incremental_at=None,
-                        last_backfill_at=None,
-                    )
-                    for a in (explicit_appids or [])
-                ]
-            elif explicit_appids is not None:
-                assert bq_reviews is not None
-                bf_candidates = [
-                    s for s in bq_reviews.get_states_for_appids(explicit_appids) if not s.backfill_complete
-                ]
-            else:
-                assert bq_reviews is not None
-                bf_candidates = bq_reviews.get_backfill_candidates(
-                    limit=app_limit,
-                    min_reviews=min_reviews,
-                    max_reviews=max_reviews,
-                    order=order,
-                )
-
-            logger.info(
-                "Track B (backfill): %d candidate app(s) (order=%s min_reviews=%d max_reviews=%s)",
-                len(bf_candidates),
-                order,
-                min_reviews,
-                max_reviews,
-            )
             bf_buffer: list[ReviewRecord] = []
             bf_dirty_states: list[AppReviewSyncState] = []
+            first_wave = True
+
+            def _flush_bf() -> None:
+                if dry_run or (not bf_buffer and not bf_dirty_states):
+                    return
+                assert bq_reviews is not None
+                _accumulate(
+                    bq_reviews.flush_backfill_chunk(
+                        bf_buffer,
+                        bf_dirty_states,
+                        scraped_at=_utc_now(now_fn),
+                        skip_metrics=skip_metrics,
+                    )
+                )
+                bf_buffer.clear()
+                bf_dirty_states.clear()
 
             try:
-                for state in bf_candidates:
-                    if budget.exhausted():
+                while not budget.exhausted():
+                    if dry_run:
+                        if not first_wave:
+                            break
+                        bf_candidates = [
+                            AppReviewSyncState(
+                                appid=a,
+                                tier="HOT",
+                                catalog_review_count=0,
+                                last_synced_catalog_review_count=None,
+                                high_watermark_updated_unix=None,
+                                backfill_cursor=None,
+                                backfill_floor_updated_unix=None,
+                                backfill_complete=False,
+                                total_pages_fetched=0,
+                                total_reviews_fetched=0,
+                                last_incremental_at=None,
+                                last_backfill_at=None,
+                            )
+                            for a in (explicit_appids or [])
+                        ]
+                    elif explicit_appids is not None:
+                        if not first_wave:
+                            break
+                        assert bq_reviews is not None
+                        bf_candidates = [
+                            s
+                            for s in bq_reviews.get_states_for_appids(explicit_appids)
+                            if not s.backfill_complete
+                            and (target_pages_per_app is None or s.total_pages_fetched < target_pages_per_app)
+                        ]
+                    else:
+                        assert bq_reviews is not None
+                        bf_candidates = bq_reviews.get_backfill_candidates(
+                            limit=app_limit,
+                            min_reviews=min_reviews,
+                            max_reviews=max_reviews,
+                            max_total_pages=target_pages_per_app,
+                            order=order,
+                        )
+                    first_wave = False
+
+                    if not bf_candidates:
+                        logger.info("Track B (backfill): no remaining candidate apps matching criteria.")
                         break
 
-                    cursor = state.backfill_cursor or "*"
-                    is_first_ever = (
-                        state.high_watermark_updated_unix is None and state.backfill_cursor is None
+                    logger.info(
+                        "Track B (backfill): %d candidate app(s) (order=%s min_reviews=%d max_reviews=%s target_pages=%s)",
+                        len(bf_candidates),
+                        order,
+                        min_reviews,
+                        max_reviews,
+                        target_pages_per_app,
                     )
-                    pages_this_app = 0
-                    touched_this_app = False
 
-                    while not budget.exhausted():
-                        if max_pages_per_app is not None and pages_this_app >= max_pages_per_app:
+                    progressed_this_wave = False
+                    for state in bf_candidates:
+                        if budget.exhausted():
                             break
-                        page = client.fetch_page(
-                            state.appid,
-                            cursor=cursor,
-                            filter_mode=FILTER_UPDATED,
-                        )
-                        budget.record_call()
-                        pages_this_app += 1
-                        touched_this_app = True
-                        now_ts = _utc_now(now_fn)
+                        if target_pages_per_app is not None and state.total_pages_fetched >= target_pages_per_app:
+                            continue
 
-                        if page.reviews:
-                            if is_first_ever and pages_this_app == 1:
-                                state.high_watermark_updated_unix = max(
+                        cursor = state.backfill_cursor or "*"
+                        is_first_ever = (
+                            state.high_watermark_updated_unix is None and state.backfill_cursor is None
+                        )
+                        pages_this_app = 0
+                        touched_this_app = False
+
+                        while not budget.exhausted():
+                            if max_pages_per_app is not None and pages_this_app >= max_pages_per_app:
+                                break
+                            if (
+                                target_pages_per_app is not None
+                                and state.total_pages_fetched >= target_pages_per_app
+                            ):
+                                break
+                            page = client.fetch_page(
+                                state.appid,
+                                cursor=cursor,
+                                filter_mode=FILTER_UPDATED,
+                            )
+                            budget.record_call()
+                            pages_this_app += 1
+                            touched_this_app = True
+                            progressed_this_wave = True
+                            now_ts = _utc_now(now_fn)
+
+                            if page.reviews:
+                                if is_first_ever and pages_this_app == 1:
+                                    state.high_watermark_updated_unix = max(
+                                        r.timestamp_updated_unix for r in page.reviews
+                                    )
+                                    state.last_incremental_at = now_ts
+                                    state.last_synced_catalog_review_count = state.catalog_review_count
+
+                                state.backfill_floor_updated_unix = min(
                                     r.timestamp_updated_unix for r in page.reviews
                                 )
-                                state.last_incremental_at = now_ts
-                                state.last_synced_catalog_review_count = state.catalog_review_count
+                                state.total_pages_fetched += 1
+                                state.total_reviews_fetched += len(page.reviews)
+                                state.last_backfill_at = now_ts
+                                bf_buffer.extend(page.reviews)
+                                reviews_fetched += len(page.reviews)
 
-                            state.backfill_floor_updated_unix = min(
-                                r.timestamp_updated_unix for r in page.reviews
+                            progress.maybe_log(
+                                calls=budget.calls_made,
+                                apps_touched=apps_touched,
+                                apps_completed=apps_completed_backfill,
+                                reviews_fetched=reviews_fetched,
+                                reviews_inserted=reviews_inserted,
                             )
-                            state.total_pages_fetched += 1
-                            state.total_reviews_fetched += len(page.reviews)
-                            state.last_backfill_at = now_ts
-                            bf_buffer.extend(page.reviews)
-                            reviews_fetched += len(page.reviews)
 
-                        if not page.reviews or page.next_cursor is None:
-                            state.backfill_complete = True
-                            state.backfill_cursor = None
-                            state.last_backfill_at = now_ts
-                            apps_completed_backfill += 1
-                            break
+                            if not page.reviews or page.next_cursor is None:
+                                state.backfill_complete = True
+                                state.backfill_cursor = None
+                                state.last_backfill_at = now_ts
+                                apps_completed_backfill += 1
+                                break
 
-                        state.backfill_cursor = page.next_cursor
-                        cursor = page.next_cursor
+                            state.backfill_cursor = page.next_cursor
+                            cursor = page.next_cursor
 
-                    if touched_this_app:
-                        apps_touched += 1
-                        bf_dirty_states.append(state)
+                        if touched_this_app:
+                            apps_touched += 1
+                            bf_dirty_states.append(state)
 
-                    if not dry_run and (
-                        len(bf_buffer) >= settings.reviews_flush_size or len(bf_dirty_states) >= 250
-                    ):
-                        assert bq_reviews is not None
-                        _accumulate(
-                            bq_reviews.flush_backfill_chunk(
-                                bf_buffer,
-                                bf_dirty_states,
-                                scraped_at=_utc_now(now_fn),
-                                skip_metrics=skip_metrics,
+                        if not dry_run and (
+                            len(bf_buffer) >= settings.reviews_flush_size or len(bf_dirty_states) >= 250
+                        ):
+                            _flush_bf()
+                            logger.info(
+                                "Backfill checkpoint: calls=%d apps=%d completed=%d fetched=%d inserted=%d",
+                                budget.calls_made,
+                                apps_touched,
+                                apps_completed_backfill,
+                                reviews_fetched,
+                                reviews_inserted,
                             )
-                        )
-                        bf_buffer.clear()
-                        bf_dirty_states.clear()
-                        logger.info(
-                            "Backfill checkpoint: calls=%d apps=%d completed=%d fetched=%d inserted=%d",
-                            budget.calls_made,
-                            apps_touched,
-                            apps_completed_backfill,
-                            reviews_fetched,
-                            reviews_inserted,
-                        )
+
+                    # Flush at wave boundary so next candidate query sees updated state in BigQuery.
+                    _flush_bf()
+                    if not progressed_this_wave or len(bf_candidates) < app_limit:
+                        break
             except KeyboardInterrupt:
                 interrupted = True
                 logger.warning("KeyboardInterrupt received during Track B; flushing buffered reviews...")
             finally:
-                if not dry_run and (bf_buffer or bf_dirty_states):
-                    assert bq_reviews is not None
-                    _accumulate(
-                        bq_reviews.flush_backfill_chunk(
-                            bf_buffer,
-                            bf_dirty_states,
-                            scraped_at=_utc_now(now_fn),
-                            skip_metrics=skip_metrics,
-                        )
-                    )
-                    bf_buffer.clear()
-                    bf_dirty_states.clear()
+                _flush_bf()
+                progress.maybe_log(
+                    calls=budget.calls_made,
+                    apps_touched=apps_touched,
+                    apps_completed=apps_completed_backfill,
+                    reviews_fetched=reviews_fetched,
+                    reviews_inserted=reviews_inserted,
+                    force=True,
+                )
+
+        if not dry_run and bq_reviews is not None:
+            bq_reviews.verify_batch_integrity(
+                reviews_before=reviews_before,
+                metrics_before=metrics_before,
+                expected_reviews_added=reviews_inserted,
+                expected_metrics_added=metrics_inserted,
+                skip_metrics=skip_metrics,
+            )
 
         if not dry_run and bq_runs is not None:
             finished_at = _utc_now(now_fn)
@@ -532,7 +644,19 @@ def _build_parser() -> argparse.ArgumentParser:
         "--max-pages-per-app",
         type=int,
         default=None,
-        help="Cap pages fetched per game (e.g. 5 = 500 reviews/game for breadth-first rounds).",
+        help="Cap pages fetched per game in this single run (e.g. 5 = 500 reviews/game this run).",
+    )
+    parser.add_argument(
+        "--target-pages-per-app",
+        type=int,
+        default=None,
+        help="Cap TOTAL pages per game across all runs (e.g. 5 = stop once each game reaches 500 reviews total).",
+    )
+    parser.add_argument(
+        "--progress-interval-seconds",
+        type=float,
+        default=300.0,
+        help="Emit a [PROGRESS] heartbeat log every N seconds (default: 300 = 5 min).",
     )
     parser.add_argument(
         "--app-limit",
@@ -603,6 +727,8 @@ def main(argv: list[str] | None = None) -> int:
             max_calls=args.max_calls,
             max_minutes=args.max_minutes,
             max_pages_per_app=args.max_pages_per_app,
+            target_pages_per_app=args.target_pages_per_app,
+            progress_interval_seconds=args.progress_interval_seconds,
             app_limit=args.app_limit,
             min_reviews=args.min_reviews,
             max_reviews=args.max_reviews,

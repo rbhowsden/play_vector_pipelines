@@ -174,6 +174,24 @@ class ReviewsFlushStats:
     states_updated: int
 
 
+@dataclass(frozen=True)
+class BatchVerification:
+    """Post-batch integrity check results from BigQuery."""
+
+    reviews_before: int
+    reviews_after: int
+    reviews_delta: int
+    expected_reviews_added: int
+    metrics_before: int | None
+    metrics_after: int | None
+    metrics_delta: int | None
+    expected_metrics_added: int | None
+    duplicate_rows: int
+    distinct_apps: int
+    min_created_at: datetime | None
+    max_created_at: datetime | None
+
+
 def _ensure_utc(dt: datetime) -> datetime:
     if dt.tzinfo is None:
         return dt.replace(tzinfo=timezone.utc)
@@ -614,7 +632,116 @@ class BigQueryReviewsStore:
             exists_ok=True,
         )
 
+        # Guard against leftover Sandbox partition expiration silently deleting historical reviews.
+        tables_to_check = [self.reviews_table_id]
+        if not skip_metrics:
+            tables_to_check.append(self.metrics_table_id)
+        for t_id in tables_to_check:
+            live_tbl = self._client.get_table(t_id)
+            tp = getattr(live_tbl, "time_partitioning", None)
+            if tp is not None and getattr(tp, "expiration_ms", None) is not None:
+                raise RuntimeError(
+                    f"Table {t_id} has partition expiration_ms={tp.expiration_ms}! "
+                    f"Run `ALTER TABLE `{t_id}` SET OPTIONS (partition_expiration_days = NULL)` "
+                    "before ingesting historical reviews."
+                )
+
         logger.info("Verified BigQuery review tables in %s (skip_metrics=%s)", self.dataset_id, skip_metrics)
+
+    def get_table_row_counts(self, *, skip_metrics: bool = False) -> tuple[int, int | None]:
+        """Zero-cost metadata lookup of current row counts in steam_reviews (and steam_review_metrics)."""
+        reviews_rows = int(self._client.get_table(self.reviews_table_id).num_rows or 0)
+        metrics_rows = (
+            None
+            if skip_metrics
+            else int(self._client.get_table(self.metrics_table_id).num_rows or 0)
+        )
+        return reviews_rows, metrics_rows
+
+    def verify_batch_integrity(
+        self,
+        *,
+        reviews_before: int,
+        metrics_before: int | None,
+        expected_reviews_added: int,
+        expected_metrics_added: int,
+        skip_metrics: bool = False,
+    ) -> BatchVerification:
+        """Query BigQuery after a batch to verify exact row delta, zero duplicates, and date range."""
+        sql = f"""
+        SELECT
+            COUNT(*) AS total_rows,
+            COUNT(DISTINCT recommendationid) AS distinct_recs,
+            COUNT(DISTINCT appid) AS distinct_apps,
+            MIN(timestamp_created) AS min_created_at,
+            MAX(timestamp_created) AS max_created_at
+        FROM `{self.reviews_table_id}`
+        """
+        row = list(self._client.query(sql, location=self._location).result())[0]
+        reviews_after = int(row["total_rows"] or 0)
+        distinct_recs = int(row["distinct_recs"] or 0)
+        duplicate_rows = reviews_after - distinct_recs
+        distinct_apps = int(row["distinct_apps"] or 0)
+        min_created = row["min_created_at"]
+        max_created = row["max_created_at"]
+        reviews_delta = reviews_after - reviews_before
+
+        metrics_after: int | None = None
+        metrics_delta: int | None = None
+        exp_metrics: int | None = None
+        if not skip_metrics:
+            metrics_after = int(self._client.get_table(self.metrics_table_id).num_rows or 0)
+            metrics_delta = metrics_after - (metrics_before or 0)
+            exp_metrics = expected_metrics_added
+
+        verification = BatchVerification(
+            reviews_before=reviews_before,
+            reviews_after=reviews_after,
+            reviews_delta=reviews_delta,
+            expected_reviews_added=expected_reviews_added,
+            metrics_before=metrics_before,
+            metrics_after=metrics_after,
+            metrics_delta=metrics_delta,
+            expected_metrics_added=exp_metrics,
+            duplicate_rows=duplicate_rows,
+            distinct_apps=distinct_apps,
+            min_created_at=min_created,
+            max_created_at=max_created,
+        )
+
+        problems: list[str] = []
+        if reviews_delta != expected_reviews_added:
+            problems.append(
+                f"steam_reviews row delta mismatch: actual=+{reviews_delta}, expected=+{expected_reviews_added}"
+            )
+        if not skip_metrics and metrics_delta != expected_metrics_added:
+            problems.append(
+                f"steam_review_metrics row delta mismatch: actual=+{metrics_delta}, expected=+{expected_metrics_added}"
+            )
+        if duplicate_rows != 0:
+            problems.append(f"steam_reviews has {duplicate_rows} duplicate recommendationid rows")
+
+        min_str = min_created.strftime("%Y-%m-%d") if min_created else "N/A"
+        max_str = max_created.strftime("%Y-%m-%d") if max_created else "N/A"
+        if problems:
+            msg = "; ".join(problems)
+            logger.error("[VERIFY] FAILED | %s", msg)
+            raise RuntimeError(f"BigQuery batch integrity check failed: {msg}")
+
+        logger.info(
+            "[VERIFY] OK | steam_reviews: %d -> %d (delta=+%d, expected=+%d) | "
+            "metrics_delta=%s | distinct_apps=%d | date_range=%s..%s | dupes=%d",
+            reviews_before,
+            reviews_after,
+            reviews_delta,
+            expected_reviews_added,
+            f"+{metrics_delta}" if metrics_delta is not None else "skipped",
+            distinct_apps,
+            min_str,
+            max_str,
+            duplicate_rows,
+        )
+        return verification
 
     def sync_state_from_catalog(self) -> int:
         """Seed new reviewed games and refresh review counts / tiers from `steam_app_details`."""
@@ -723,6 +850,7 @@ class BigQueryReviewsStore:
         limit: int = 5000,
         min_reviews: int = 1,
         max_reviews: int | None = None,
+        max_total_pages: int | None = None,
         order: str = "round_robin",
     ) -> list[AppReviewSyncState]:
         """Return games that still have historical reviews left to backfill."""
@@ -737,6 +865,9 @@ class BigQueryReviewsStore:
         if max_reviews is not None:
             where_clauses.append("catalog_review_count <= @max_reviews")
             params.append(bigquery.ScalarQueryParameter("max_reviews", "INT64", int(max_reviews)))
+        if max_total_pages is not None:
+            where_clauses.append("total_pages_fetched < @max_total_pages")
+            params.append(bigquery.ScalarQueryParameter("max_total_pages", "INT64", int(max_total_pages)))
 
         if order == "smallest":
             order_sql = "catalog_review_count ASC, appid ASC"
@@ -796,6 +927,7 @@ class BigQueryReviewsStore:
         metrics_inserted = 0
 
         if unique_reviews:
+            reviews_before, metrics_before = self.get_table_row_counts(skip_metrics=skip_metrics)
             core_buf = _to_parquet_buffer(reviews_to_core_arrow_table(unique_reviews, scraped_at))
             core_job = self._client.load_table_from_file(
                 core_buf,
@@ -831,10 +963,28 @@ class BigQueryReviewsStore:
                 metrics_kb,
             )
             core_job.result()
-            reviews_inserted = len(unique_reviews)
             if metrics_job is not None:
                 metrics_job.result()
-                metrics_inserted = len(unique_reviews)
+
+            # Zero-cost metadata check on EVERY flush to catch silent partition expiration immediately.
+            reviews_after, metrics_after = self.get_table_row_counts(skip_metrics=skip_metrics)
+            actual_reviews_added = reviews_after - reviews_before
+            if actual_reviews_added != len(unique_reviews):
+                raise RuntimeError(
+                    f"Backfill flush integrity mismatch on {self.reviews_table_id}: "
+                    f"expected +{len(unique_reviews)} rows, BigQuery increased by +{actual_reviews_added} "
+                    f"({reviews_before} -> {reviews_after}). Check partition expiration!"
+                )
+            reviews_inserted = actual_reviews_added
+
+            if not skip_metrics and metrics_after is not None and metrics_before is not None:
+                actual_metrics_added = metrics_after - metrics_before
+                if actual_metrics_added != len(unique_reviews):
+                    raise RuntimeError(
+                        f"Backfill flush integrity mismatch on {self.metrics_table_id}: "
+                        f"expected +{len(unique_reviews)} rows, BigQuery increased by +{actual_metrics_added}."
+                    )
+                metrics_inserted = actual_metrics_added
 
         states_updated = self.upsert_states(states, scraped_at)
         return ReviewsFlushStats(

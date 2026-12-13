@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import json
 import sys
 import unittest
 from datetime import datetime, timezone
@@ -15,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from steam_scraper.bq_reviews_store import (
     AppReviewSyncState,
+    BigQueryReviewsStore,
     ReviewsFlushStats,
     build_new_metrics_insert_sql,
     build_reviews_merge_sql,
@@ -25,7 +27,7 @@ from steam_scraper.bq_reviews_store import (
     states_to_arrow_table,
 )
 from steam_scraper.config import Settings
-from steam_scraper.reviews import ReviewPage, ReviewsClient, parse_review
+from steam_scraper.reviews import PURCHASE_TYPE_ALL, ReviewPage, ReviewsClient, parse_review
 from steam_scraper.sync_reviews import run_reviews_sync
 
 _SAMPLE_RAW_REVIEW = {
@@ -123,6 +125,8 @@ class TestReviewsClientAndSchemas(unittest.TestCase):
         page = client.fetch_page(1145360, cursor="SAME_CURSOR")
         self.assertEqual(len(page.reviews), 1)
         self.assertIsNone(page.next_cursor)
+        sent_payload = json.loads(http.get_json.call_args.kwargs["params"]["input_json"])
+        self.assertEqual(sent_payload["purchase_type"], PURCHASE_TYPE_ALL)
 
     def test_parquet_roundtrips_and_column_split(self) -> None:
         now = datetime(2026, 12, 12, 12, 0, 0, tzinfo=timezone.utc)
@@ -167,6 +171,51 @@ class TestReviewsClientAndSchemas(unittest.TestCase):
         seed_sql = build_seed_state_sql("p.d.state", "p.d.details")
         self.assertIn("THEN 'HOT'", seed_sql)
 
+    def test_ensure_tables_rejects_partition_expiration(self) -> None:
+        mock_bq = MagicMock()
+        bad_tbl = MagicMock()
+        bad_tbl.time_partitioning.expiration_ms = 5184000000
+        mock_bq.get_table.return_value = bad_tbl
+
+        store = BigQueryReviewsStore(project_id="p", dataset="d", client=mock_bq)
+        with self.assertRaises(RuntimeError):
+            store.ensure_tables()
+
+    def test_verify_batch_integrity_passes_and_catches_mismatch(self) -> None:
+        mock_bq = MagicMock()
+        mock_query = MagicMock()
+        mock_query.result.return_value = [
+            {
+                "total_rows": 500,
+                "distinct_recs": 500,
+                "distinct_apps": 2,
+                "min_created_at": datetime(2017, 2, 1, tzinfo=timezone.utc),
+                "max_created_at": datetime(2026, 12, 12, tzinfo=timezone.utc),
+            }
+        ]
+        mock_bq.query.return_value = mock_query
+        metrics_tbl = MagicMock()
+        metrics_tbl.num_rows = 500
+        mock_bq.get_table.return_value = metrics_tbl
+
+        store = BigQueryReviewsStore(project_id="p", dataset="d", client=mock_bq)
+        v = store.verify_batch_integrity(
+            reviews_before=0,
+            metrics_before=0,
+            expected_reviews_added=500,
+            expected_metrics_added=500,
+        )
+        self.assertEqual(v.reviews_delta, 500)
+        self.assertEqual(v.duplicate_rows, 0)
+
+        with self.assertRaises(RuntimeError):
+            store.verify_batch_integrity(
+                reviews_before=0,
+                metrics_before=0,
+                expected_reviews_added=1000,
+                expected_metrics_added=1000,
+            )
+
 
 class TestTwoTrackReviewsSync(unittest.TestCase):
     def test_backfill_initializes_watermark_and_saves_cursor(self) -> None:
@@ -183,6 +232,7 @@ class TestTwoTrackReviewsSync(unittest.TestCase):
 
         state = _make_state(1145360)
         store = MagicMock()
+        store.get_table_row_counts.return_value = (0, 0)
         store.get_backfill_candidates.return_value = [state]
         store.flush_backfill_chunk.side_effect = lambda revs, sts, scraped_at, skip_metrics=False: ReviewsFlushStats(
             reviews_inserted=len(revs),
@@ -223,6 +273,7 @@ class TestTwoTrackReviewsSync(unittest.TestCase):
         s1 = _make_state(10)
         s2 = _make_state(20)
         store = MagicMock()
+        store.get_table_row_counts.return_value = (0, 0)
         store.get_backfill_candidates.return_value = [s1, s2]
         store.flush_backfill_chunk.side_effect = (
             lambda revs, sts, scraped_at, skip_metrics=False: ReviewsFlushStats(len(revs), 0, len(revs), len(sts))
@@ -245,6 +296,44 @@ class TestTwoTrackReviewsSync(unittest.TestCase):
         self.assertEqual(s1.backfill_cursor, "CUR_10_P2")
         self.assertEqual(s2.backfill_cursor, "CUR_20_P2")
 
+    def test_backfill_target_pages_per_app_stops_at_total_cap(self) -> None:
+        fixed_now = datetime(2026, 12, 12, 12, 0, 0, tzinfo=timezone.utc)
+        r1 = parse_review(10, dict(_SAMPLE_RAW_REVIEW, recommendationid="1", timestamp_updated=2000))
+        r2 = parse_review(10, dict(_SAMPLE_RAW_REVIEW, recommendationid="2", timestamp_updated=1500))
+
+        client = MagicMock()
+        client.fetch_page.side_effect = [
+            ReviewPage(10, [r1], next_cursor="CUR_P4", total_matching=1000),
+            ReviewPage(10, [r2], next_cursor="CUR_P5", total_matching=1000),
+        ]
+
+        # App already has 3 pages fetched; target is 5 -> should fetch exactly 2 more pages and stop.
+        s1 = _make_state(10, high_watermark=5000, backfill_cursor="CUR_P3")
+        s1.total_pages_fetched = 3
+        store = MagicMock()
+        store.get_table_row_counts.return_value = (0, 0)
+        store.get_backfill_candidates.return_value = [s1]
+        store.flush_backfill_chunk.side_effect = (
+            lambda revs, sts, scraped_at, skip_metrics=False: ReviewsFlushStats(len(revs), 0, len(revs), len(sts))
+        )
+        runs_store = MagicMock()
+
+        res = run_reviews_sync(
+            _make_settings(),
+            mode="backfill",
+            target_pages_per_app=5,
+            reviews_client=client,
+            reviews_store=store,
+            runs_store=runs_store,
+            now_fn=lambda: fixed_now,
+        )
+
+        self.assertEqual(res.api_calls, 2)
+        self.assertEqual(s1.total_pages_fetched, 5)
+        self.assertFalse(s1.backfill_complete)
+        self.assertEqual(s1.backfill_cursor, "CUR_P5")
+        self.assertEqual(store.get_backfill_candidates.call_args.kwargs["max_total_pages"], 5)
+
     def test_incremental_stops_at_overlap_cutoff_and_advances_watermark(self) -> None:
         fixed_now = datetime(2026, 12, 12, 12, 0, 0, tzinfo=timezone.utc)
         # Watermark is 10000, overlap is 300 -> cutoff is 9700.
@@ -259,6 +348,7 @@ class TestTwoTrackReviewsSync(unittest.TestCase):
 
         state = _make_state(1145360, high_watermark=10000)
         store = MagicMock()
+        store.get_table_row_counts.return_value = (0, 0)
         store.get_due_incremental_apps.return_value = [state]
         store.flush_incremental_chunk.side_effect = (
             lambda revs, sts, scraped_at, skip_metrics=False: ReviewsFlushStats(
@@ -296,6 +386,7 @@ class TestTwoTrackReviewsSync(unittest.TestCase):
         s1 = _make_state(10)
         s2 = _make_state(20)
         store = MagicMock()
+        store.get_table_row_counts.return_value = (0, 0)
         store.get_backfill_candidates.return_value = [s1, s2]
         store.flush_backfill_chunk.return_value = ReviewsFlushStats(1, 0, 1, 1)
         runs_store = MagicMock()
@@ -321,6 +412,7 @@ class TestTwoTrackReviewsSync(unittest.TestCase):
         client = MagicMock()
         client.fetch_page.return_value = ReviewPage(10, [r1], next_cursor=None, total_matching=1)
         store = MagicMock()
+        store.get_table_row_counts.return_value = (0, None)
         store.get_backfill_candidates.return_value = [_make_state(10)]
         store.flush_backfill_chunk.return_value = ReviewsFlushStats(1, 0, 0, 1)
         runs_store = MagicMock()
