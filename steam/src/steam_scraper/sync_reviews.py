@@ -137,6 +137,7 @@ def run_reviews_sync(
     max_minutes: float | None = None,
     max_pages_per_app: int | None = None,
     target_pages_per_app: int | None = None,
+    flush_size: int | None = None,
     progress_interval_seconds: float = 300.0,
     app_limit: int = 5000,
     min_reviews: int = 1,
@@ -157,6 +158,9 @@ def run_reviews_sync(
         raise ValueError(f"Unsupported mode: {mode!r} (expected 'incremental', 'backfill', or 'both').")
     if dry_run and not explicit_appids:
         raise ValueError("--dry-run requires --appids (e.g. --appids 1145360).")
+    effective_flush_size = flush_size if flush_size is not None else settings.reviews_flush_size
+    if effective_flush_size < 1:
+        raise ValueError("--flush-size must be >= 1.")
 
     run_id = uuid.uuid4().hex
     started_at = _utc_now(now_fn)
@@ -226,7 +230,7 @@ def run_reviews_sync(
             max_minutes,
             max_pages_per_app,
             target_pages_per_app,
-            settings.reviews_flush_size,
+            effective_flush_size,
             skip_metrics,
             dry_run,
         )
@@ -267,6 +271,7 @@ def run_reviews_sync(
             logger.info("Track A (incremental): %d due app(s)", len(inc_candidates))
             inc_buffer: list[ReviewRecord] = []
             inc_dirty_states: list[AppReviewSyncState] = []
+            inc_aborted = False
 
             try:
                 for state in inc_candidates:
@@ -315,7 +320,7 @@ def run_reviews_sync(
                         inc_dirty_states.append(state)
 
                     if not dry_run and (
-                        len(inc_buffer) >= settings.reviews_flush_size or len(inc_dirty_states) >= 250
+                        len(inc_buffer) >= effective_flush_size or len(inc_dirty_states) >= 1000
                     ):
                         assert bq_reviews is not None
                         _accumulate(
@@ -331,8 +336,11 @@ def run_reviews_sync(
             except KeyboardInterrupt:
                 interrupted = True
                 logger.warning("KeyboardInterrupt received during Track A; flushing buffered reviews...")
+            except Exception:
+                inc_aborted = True
+                raise
             finally:
-                if not dry_run and (inc_buffer or inc_dirty_states):
+                if not dry_run and not inc_aborted and (inc_buffer or inc_dirty_states):
                     assert bq_reviews is not None
                     _accumulate(
                         bq_reviews.flush_incremental_chunk(
@@ -352,6 +360,7 @@ def run_reviews_sync(
             bf_buffer: list[ReviewRecord] = []
             bf_dirty_states: list[AppReviewSyncState] = []
             first_wave = True
+            bf_aborted = False
 
             def _flush_bf() -> None:
                 if dry_run or (not bf_buffer and not bf_dirty_states):
@@ -497,7 +506,7 @@ def run_reviews_sync(
                             bf_dirty_states.append(state)
 
                         if not dry_run and (
-                            len(bf_buffer) >= settings.reviews_flush_size or len(bf_dirty_states) >= 250
+                            len(bf_buffer) >= effective_flush_size or len(bf_dirty_states) >= 1000
                         ):
                             _flush_bf()
                             logger.info(
@@ -516,8 +525,12 @@ def run_reviews_sync(
             except KeyboardInterrupt:
                 interrupted = True
                 logger.warning("KeyboardInterrupt received during Track B; flushing buffered reviews...")
+            except Exception:
+                bf_aborted = True
+                raise
             finally:
-                _flush_bf()
+                if not bf_aborted:
+                    _flush_bf()
                 progress.maybe_log(
                     calls=budget.calls_made,
                     apps_touched=apps_touched,
@@ -653,6 +666,12 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Cap TOTAL pages per game across all runs (e.g. 5 = stop once each game reaches 500 reviews total).",
     )
     parser.add_argument(
+        "--flush-size",
+        type=int,
+        default=None,
+        help="Buffer this many reviews before flushing to BigQuery (default: STEAM_REVIEWS_FLUSH_SIZE = 100000).",
+    )
+    parser.add_argument(
         "--progress-interval-seconds",
         type=float,
         default=300.0,
@@ -728,6 +747,7 @@ def main(argv: list[str] | None = None) -> int:
             max_minutes=args.max_minutes,
             max_pages_per_app=args.max_pages_per_app,
             target_pages_per_app=args.target_pages_per_app,
+            flush_size=args.flush_size,
             progress_interval_seconds=args.progress_interval_seconds,
             app_limit=args.app_limit,
             min_reviews=args.min_reviews,

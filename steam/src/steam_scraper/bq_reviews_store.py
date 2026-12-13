@@ -1,10 +1,10 @@
 """BigQuery storage layer for Steam reviews, disposable query-time metrics, and per-app sync state.
 
 Tables managed inside `{project}.{dataset}`:
-  - `steam_reviews`        — Core review table (MONTH-partitioned by `timestamp_created`,
+  - `steam_reviews`        — Core review table (YEAR-partitioned by `timestamp_created`,
                              clustered by `appid, author_steamid, recommendationid`).
                              Updated on daily incremental MERGEs when authors edit reviews.
-  - `steam_review_metrics` — Disposable query-time signals (MONTH-partitioned by `timestamp_created`,
+  - `steam_review_metrics` — Disposable query-time signals (YEAR-partitioned by `timestamp_created`,
                              clustered by `appid, recommendationid`). Captured once on first
                              insert, never updated, safe to DROP anytime if storage gets tight.
   - `review_sync_state`    — Per-appid two-track watermark & backfill cursor state (clustered by `appid`).
@@ -596,9 +596,11 @@ class BigQueryReviewsStore:
         dataset_ref.location = self._location
         self._client.create_dataset(dataset_ref, exists_ok=True)
 
+        # YEAR partitioning keeps ~17 partitions across Steam's history (vs ~200 monthly),
+        # staying well under BigQuery's 30,000/day column-partition modification quota.
         reviews_tbl = bigquery.Table(self.reviews_table_id, schema=_REVIEWS_CORE_BQ_SCHEMA)
         reviews_tbl.time_partitioning = bigquery.TimePartitioning(
-            type_=bigquery.TimePartitioningType.MONTH,
+            type_=bigquery.TimePartitioningType.YEAR,
             field="timestamp_created",
         )
         reviews_tbl.clustering_fields = ["appid", "author_steamid", "recommendationid"]
@@ -612,7 +614,7 @@ class BigQueryReviewsStore:
         if not skip_metrics:
             metrics_tbl = bigquery.Table(self.metrics_table_id, schema=_METRICS_BQ_SCHEMA)
             metrics_tbl.time_partitioning = bigquery.TimePartitioning(
-                type_=bigquery.TimePartitioningType.MONTH,
+                type_=bigquery.TimePartitioningType.YEAR,
                 field="timestamp_created",
             )
             metrics_tbl.clustering_fields = ["appid", "recommendationid"]

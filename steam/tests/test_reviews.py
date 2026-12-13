@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 import pyarrow.parquet as pq
+from google.cloud import bigquery
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -180,6 +181,28 @@ class TestReviewsClientAndSchemas(unittest.TestCase):
         store = BigQueryReviewsStore(project_id="p", dataset="d", client=mock_bq)
         with self.assertRaises(RuntimeError):
             store.ensure_tables()
+
+    def test_ensure_tables_uses_year_partitioning(self) -> None:
+        mock_bq = MagicMock()
+        ok_tbl = MagicMock()
+        ok_tbl.time_partitioning.expiration_ms = None
+        mock_bq.get_table.return_value = ok_tbl
+
+        store = BigQueryReviewsStore(project_id="p", dataset="d", client=mock_bq)
+        store.ensure_tables()
+
+        created = {
+            call.args[0].table_id: call.args[0]
+            for call in mock_bq.create_table.call_args_list
+        }
+        self.assertEqual(
+            created["steam_reviews"].time_partitioning.type_,
+            bigquery.TimePartitioningType.YEAR,
+        )
+        self.assertEqual(
+            created["steam_review_metrics"].time_partitioning.type_,
+            bigquery.TimePartitioningType.YEAR,
+        )
 
     def test_verify_batch_integrity_passes_and_catches_mismatch(self) -> None:
         mock_bq = MagicMock()
@@ -405,6 +428,34 @@ class TestTwoTrackReviewsSync(unittest.TestCase):
         store.flush_backfill_chunk.assert_called_once()
         recorded = runs_store.record_run.call_args[0][0]
         self.assertEqual(recorded.status, "INTERRUPTED")
+
+    def test_failed_flush_is_not_retried_in_finally(self) -> None:
+        fixed_now = datetime(2026, 12, 12, 12, 0, 0, tzinfo=timezone.utc)
+        r1 = parse_review(10, dict(_SAMPLE_RAW_REVIEW, recommendationid="1", timestamp_updated=5000))
+        client = MagicMock()
+        client.fetch_page.return_value = ReviewPage(10, [r1], next_cursor=None, total_matching=1)
+
+        store = MagicMock()
+        store.get_table_row_counts.return_value = (0, 0)
+        store.get_backfill_candidates.return_value = [_make_state(10)]
+        store.flush_backfill_chunk.side_effect = RuntimeError("403 Quota exceeded")
+        runs_store = MagicMock()
+
+        with self.assertRaises(RuntimeError):
+            run_reviews_sync(
+                _make_settings(),
+                mode="backfill",
+                flush_size=1,
+                reviews_client=client,
+                reviews_store=store,
+                runs_store=runs_store,
+                now_fn=lambda: fixed_now,
+            )
+
+        # Must NOT retry the failed flush in `finally:` (avoids duplicate appends on partial failure).
+        store.flush_backfill_chunk.assert_called_once()
+        recorded = runs_store.record_run.call_args[0][0]
+        self.assertEqual(recorded.status, "FAILED")
 
     def test_skip_metrics_flag_propagates_to_store(self) -> None:
         fixed_now = datetime(2026, 12, 12, 12, 0, 0, tzinfo=timezone.utc)

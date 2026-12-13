@@ -36,7 +36,7 @@ class Settings:
     details_language: str = "english"
     details_country_code: str = "US"
     reviews_interval_seconds: float = 0.5
-    reviews_flush_size: int = 10000
+    reviews_flush_size: int = 100000
     reviews_overlap_seconds: int = 300
 
     @property
@@ -80,7 +80,7 @@ class Settings:
         details_language = os.getenv("STEAM_LANGUAGE", "english").strip() or "english"
         details_country_code = os.getenv("STEAM_COUNTRY_CODE", "US").strip() or "US"
         reviews_interval = float(os.getenv("STEAM_REVIEWS_INTERVAL_SECONDS", "0.5"))
-        reviews_flush_size = int(os.getenv("STEAM_REVIEWS_FLUSH_SIZE", "10000"))
+        reviews_flush_size = int(os.getenv("STEAM_REVIEWS_FLUSH_SIZE", "100000"))
         reviews_overlap_seconds = int(os.getenv("STEAM_REVIEWS_OVERLAP_SECONDS", "300"))
 
         if not (1 <= page_size <= 50000):
