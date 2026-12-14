@@ -177,12 +177,16 @@ class ReviewsClient:
         raw_reviews = response.get("reviews") or []
         reviews = [parse_review(appid, item) for item in raw_reviews if isinstance(item, dict)]
 
+        total_matching = _opt_int(response.get("total_matching"))
         next_cursor_raw = response.get("cursor")
         next_cursor = str(next_cursor_raw).strip() if next_cursor_raw else None
-        if not reviews or next_cursor == cursor:
+        if (
+            not reviews
+            or next_cursor == cursor
+            or (cursor == "*" and total_matching is not None and total_matching > 0 and len(reviews) >= total_matching)
+        ):
             next_cursor = None
 
-        total_matching = _opt_int(response.get("total_matching"))
         return ReviewPage(
             appid=int(appid),
             reviews=reviews,

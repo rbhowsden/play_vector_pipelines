@@ -445,6 +445,7 @@ def run_reviews_sync(
                             state.high_watermark_updated_unix is None and state.backfill_cursor is None
                         )
                         pages_this_app = 0
+                        app_reviews_this_run = 0
                         touched_this_app = False
 
                         while not budget.exhausted():
@@ -479,6 +480,7 @@ def run_reviews_sync(
                                 )
                                 state.total_pages_fetched += 1
                                 state.total_reviews_fetched += len(page.reviews)
+                                app_reviews_this_run += len(page.reviews)
                                 state.last_backfill_at = now_ts
                                 bf_buffer.extend(page.reviews)
                                 reviews_fetched += len(page.reviews)
@@ -491,7 +493,13 @@ def run_reviews_sync(
                                 reviews_inserted=reviews_inserted,
                             )
 
-                            if not page.reviews or page.next_cursor is None:
+                            reached_total = (
+                                is_first_ever
+                                and page.total_matching is not None
+                                and page.total_matching > 0
+                                and app_reviews_this_run >= page.total_matching
+                            )
+                            if not page.reviews or page.next_cursor is None or reached_total:
                                 state.backfill_complete = True
                                 state.backfill_cursor = None
                                 state.last_backfill_at = now_ts

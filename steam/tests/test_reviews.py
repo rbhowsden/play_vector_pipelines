@@ -129,6 +129,36 @@ class TestReviewsClientAndSchemas(unittest.TestCase):
         sent_payload = json.loads(http.get_json.call_args.kwargs["params"]["input_json"])
         self.assertEqual(sent_payload["purchase_type"], PURCHASE_TYPE_ALL)
 
+    def test_fetch_page_stops_on_first_page_when_total_matching_reached(self) -> None:
+        http = MagicMock()
+        r1 = dict(_SAMPLE_RAW_REVIEW, recommendationid="1")
+        r2 = dict(_SAMPLE_RAW_REVIEW, recommendationid="2")
+
+        http.get_json.return_value = {
+            "response": {"reviews": [r1, r2], "cursor": "NEXT_CUR", "total_matching": 2}
+        }
+        client = ReviewsClient(http)
+        page = client.fetch_page(1145360, cursor="*")
+        self.assertIsNone(page.next_cursor)
+
+        http.get_json.return_value = {
+            "response": {"reviews": [r1, r2], "cursor": "NEXT_CUR", "total_matching": 500}
+        }
+        page = client.fetch_page(1145360, cursor="*")
+        self.assertEqual(page.next_cursor, "NEXT_CUR")
+
+        http.get_json.return_value = {
+            "response": {"reviews": [r1, r2], "cursor": "NEXT_CUR", "total_matching": 0}
+        }
+        page = client.fetch_page(1145360, cursor="*")
+        self.assertEqual(page.next_cursor, "NEXT_CUR")
+
+        http.get_json.return_value = {
+            "response": {"reviews": [r1, r2], "cursor": "CUR_P3", "total_matching": 2}
+        }
+        page = client.fetch_page(1145360, cursor="CUR_P2")
+        self.assertEqual(page.next_cursor, "CUR_P3")
+
     def test_parquet_roundtrips_and_column_split(self) -> None:
         now = datetime(2026, 12, 12, 12, 0, 0, tzinfo=timezone.utc)
         rec_ok = parse_review(1145360, _SAMPLE_RAW_REVIEW)
@@ -356,6 +386,74 @@ class TestTwoTrackReviewsSync(unittest.TestCase):
         self.assertFalse(s1.backfill_complete)
         self.assertEqual(s1.backfill_cursor, "CUR_P5")
         self.assertEqual(store.get_backfill_candidates.call_args.kwargs["max_total_pages"], 5)
+
+    def test_backfill_stops_multipage_when_total_matching_reached_without_empty_call(self) -> None:
+        fixed_now = datetime(2026, 12, 12, 12, 0, 0, tzinfo=timezone.utc)
+        r1 = parse_review(10, dict(_SAMPLE_RAW_REVIEW, recommendationid="1", timestamp_updated=3000))
+        r2 = parse_review(10, dict(_SAMPLE_RAW_REVIEW, recommendationid="2", timestamp_updated=2000))
+        r3 = parse_review(10, dict(_SAMPLE_RAW_REVIEW, recommendationid="3", timestamp_updated=1000))
+
+        client = MagicMock()
+        client.fetch_page.side_effect = [
+            ReviewPage(10, [r1, r2], next_cursor="CUR_P2", total_matching=3),
+            ReviewPage(10, [r3], next_cursor="CUR_P3", total_matching=3),
+        ]
+
+        state = _make_state(10)
+        store = MagicMock()
+        store.get_table_row_counts.return_value = (0, 0)
+        store.get_backfill_candidates.return_value = [state]
+        store.flush_backfill_chunk.side_effect = (
+            lambda revs, sts, scraped_at, skip_metrics=False: ReviewsFlushStats(len(revs), 0, len(revs), len(sts))
+        )
+        runs_store = MagicMock()
+
+        res = run_reviews_sync(
+            _make_settings(),
+            mode="backfill",
+            reviews_client=client,
+            reviews_store=store,
+            runs_store=runs_store,
+            now_fn=lambda: fixed_now,
+        )
+
+        self.assertEqual(res.api_calls, 2)
+        self.assertEqual(res.reviews_inserted, 3)
+        self.assertEqual(res.apps_completed_backfill, 1)
+        self.assertTrue(state.backfill_complete)
+        self.assertIsNone(state.backfill_cursor)
+        self.assertEqual(client.fetch_page.call_count, 2)
+
+    def test_backfill_resumed_app_does_not_stop_early_on_shrunk_total_matching(self) -> None:
+        fixed_now = datetime(2026, 12, 12, 12, 0, 0, tzinfo=timezone.utc)
+        r1 = parse_review(10, dict(_SAMPLE_RAW_REVIEW, recommendationid="1", timestamp_updated=2000))
+
+        client = MagicMock()
+        client.fetch_page.return_value = ReviewPage(10, [r1], next_cursor="CUR_P6", total_matching=1)
+
+        state = _make_state(10, high_watermark=5000, backfill_cursor="CUR_P5")
+        state.total_pages_fetched = 5
+        state.total_reviews_fetched = 500
+        store = MagicMock()
+        store.get_table_row_counts.return_value = (0, 0)
+        store.get_backfill_candidates.return_value = [state]
+        store.flush_backfill_chunk.side_effect = (
+            lambda revs, sts, scraped_at, skip_metrics=False: ReviewsFlushStats(len(revs), 0, len(revs), len(sts))
+        )
+        runs_store = MagicMock()
+
+        run_reviews_sync(
+            _make_settings(),
+            mode="backfill",
+            max_pages_per_app=1,
+            reviews_client=client,
+            reviews_store=store,
+            runs_store=runs_store,
+            now_fn=lambda: fixed_now,
+        )
+
+        self.assertFalse(state.backfill_complete)
+        self.assertEqual(state.backfill_cursor, "CUR_P6")
 
     def test_incremental_stops_at_overlap_cutoff_and_advances_watermark(self) -> None:
         fixed_now = datetime(2026, 12, 12, 12, 0, 0, tzinfo=timezone.utc)
