@@ -527,6 +527,50 @@ class TestTwoTrackReviewsSync(unittest.TestCase):
         recorded = runs_store.record_run.call_args[0][0]
         self.assertEqual(recorded.status, "INTERRUPTED")
 
+    def test_mid_app_keyboard_interrupt_persists_in_progress_cursor(self) -> None:
+        fixed_now = datetime(2026, 12, 12, 12, 0, 0, tzinfo=timezone.utc)
+        r1 = parse_review(10, dict(_SAMPLE_RAW_REVIEW, recommendationid="1", timestamp_updated=5000))
+
+        client = MagicMock()
+        client.fetch_page.side_effect = [
+            ReviewPage(10, [r1], next_cursor="cursor_page_2", total_matching=500),
+            KeyboardInterrupt(),
+        ]
+
+        s1 = _make_state(10, backfill_cursor="cursor_page_1")
+        s1.total_pages_fetched = 100
+        captured: list[tuple[list[ReviewRecord], list[AppReviewSyncState]]] = []
+
+        def _capture_flush(revs, sts, scraped_at, skip_metrics=False):
+            captured.append((list(revs), list(sts)))
+            return ReviewsFlushStats(len(revs), 0, len(revs), len(sts))
+
+        store = MagicMock()
+        store.get_table_row_counts.return_value = (10000, 10000)
+        store.get_backfill_candidates.return_value = [s1]
+        store.flush_backfill_chunk.side_effect = _capture_flush
+        runs_store = MagicMock()
+
+        res = run_reviews_sync(
+            _make_settings(),
+            mode="backfill",
+            reviews_client=client,
+            reviews_store=store,
+            runs_store=runs_store,
+            now_fn=lambda: fixed_now,
+        )
+
+        self.assertTrue(res.interrupted)
+        self.assertEqual(res.apps_touched, 1)
+        self.assertEqual(res.reviews_inserted, 1)
+        self.assertEqual(len(captured), 1)
+        flushed_reviews, flushed_states = captured[0]
+        self.assertEqual(len(flushed_reviews), 1)
+        self.assertEqual(len(flushed_states), 1)
+        self.assertEqual(flushed_states[0].appid, 10)
+        self.assertEqual(flushed_states[0].backfill_cursor, "cursor_page_2")
+        self.assertEqual(flushed_states[0].total_pages_fetched, 101)
+
     def test_failed_flush_is_not_retried_in_finally(self) -> None:
         fixed_now = datetime(2026, 12, 12, 12, 0, 0, tzinfo=timezone.utc)
         r1 = parse_review(10, dict(_SAMPLE_RAW_REVIEW, recommendationid="1", timestamp_updated=5000))

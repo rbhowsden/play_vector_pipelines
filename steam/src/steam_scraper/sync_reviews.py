@@ -463,7 +463,10 @@ def run_reviews_sync(
                             )
                             budget.record_call()
                             pages_this_app += 1
-                            touched_this_app = True
+                            if not touched_this_app:
+                                touched_this_app = True
+                                apps_touched += 1
+                                bf_dirty_states.append(state)
                             progressed_this_wave = True
                             now_ts = _utc_now(now_fn)
 
@@ -508,10 +511,6 @@ def run_reviews_sync(
 
                             state.backfill_cursor = page.next_cursor
                             cursor = page.next_cursor
-
-                        if touched_this_app:
-                            apps_touched += 1
-                            bf_dirty_states.append(state)
 
                         if not dry_run and (
                             len(bf_buffer) >= effective_flush_size or len(bf_dirty_states) >= 1000
