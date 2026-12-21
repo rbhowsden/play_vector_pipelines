@@ -34,7 +34,10 @@ logger = logging.getLogger(__name__)
 PIPELINE_NAME = "player_summaries"
 DEFAULT_PLAYER_LIMIT = 100_000
 DEFAULT_FLUSH_SIZE = 10_000
+DEFAULT_WAVE_SIZE = 100_000
 DEFAULT_INTERVAL_SECONDS = 0.5
+DEFAULT_MAX_RETRIES = 7
+DEFAULT_BASE_BACKOFF_SECONDS = 3.0
 
 
 @dataclass(frozen=True)
@@ -68,9 +71,11 @@ def sync_player_summaries(
     limit: int = DEFAULT_PLAYER_LIMIT,
     min_reviews: int = 0,
     source: str | None = None,
+    bucket: int | None = None,
     refresh_stale_days: int | None = None,
     batch_size: int = MAX_SUMMARIES_PER_CALL,
     flush_size: int = DEFAULT_FLUSH_SIZE,
+    wave_size: int | None = None,
     max_calls: int | None = None,
     max_minutes: float | None = None,
     dry_run: bool = False,
@@ -148,35 +153,9 @@ def sync_player_summaries(
     effective_limit = limit
     if max_calls is not None:
         effective_limit = min(effective_limit, max_calls * batch_size)
+    effective_wave_size = max(flush_size, wave_size or DEFAULT_WAVE_SIZE)
 
-    if candidate_ids is not None:
-        steamids = list(dict.fromkeys(str(s).strip() for s in candidate_ids if str(s).strip()))
-        steamids = steamids[:effective_limit]
-    else:
-        assert players_store is not None
-        if refresh_stale_days is not None:
-            steamids = players_store.fetch_stale_player_ids(
-                stale_days=refresh_stale_days,
-                limit=effective_limit,
-            )
-            logger.info(
-                "Loaded %d stale player IDs (>%d days old) from player_sync_state",
-                len(steamids),
-                refresh_stale_days,
-            )
-        else:
-            steamids = players_store.fetch_unsynced_player_ids(
-                limit=effective_limit,
-                min_reviews=min_reviews,
-                source=source,
-            )
-            logger.info(
-                "Loaded %d unsynced player IDs from player_sync_state (min_reviews=%d, source=%s)",
-                len(steamids),
-                min_reviews,
-                source or "any",
-            )
-
+    candidates_fetched = 0
     api_calls = 0
     players_processed = 0
     public_players = 0
@@ -185,25 +164,54 @@ def sync_player_summaries(
     players_merged = 0
     history_rows_inserted = 0
     interrupted = False
+    flush_failed = False
     buffer: list[PlayerSnapshotRow] = []
 
+    budget_stop_logged = False
+
+    def _budget_exhausted() -> bool:
+        nonlocal budget_stop_logged
+        if players_processed >= effective_limit:
+            return True
+        if max_calls is not None and api_calls >= max_calls:
+            if not budget_stop_logged:
+                logger.info("Reached --max-calls=%d; stopping cleanly.", max_calls)
+                budget_stop_logged = True
+            return True
+        if max_seconds is not None and (clock_fn() - start_clock) >= max_seconds:
+            if not budget_stop_logged:
+                logger.info("Reached --max-minutes=%.1f; stopping cleanly.", max_minutes)
+                budget_stop_logged = True
+            return True
+        return False
+
     def _flush() -> None:
-        nonlocal players_merged, history_rows_inserted
+        nonlocal players_merged, history_rows_inserted, flush_failed
         if not buffer:
             return
         if dry_run or players_store is None:
             logger.info("[DRY RUN] Would flush %d player summaries to BigQuery", len(buffer))
             buffer.clear()
             return
-        stats = players_store.flush_players_batch(buffer, synced_at=now_fn())
+        try:
+            stats = players_store.flush_players_batch(buffer, synced_at=now_fn())
+        except BaseException:
+            flush_failed = True
+            raise
         players_merged += stats.players_merged
         history_rows_inserted += stats.history_rows_inserted
+        elapsed_s = max(0.001, clock_fn() - start_clock)
+        rate = api_calls / elapsed_s
         logger.info(
-            "Flushed %d players to BigQuery (merged=%d, history_rows=%d, state_updated=%d | totals: processed=%d, public=%d, private=%d, missing=%d)",
+            "Flushed %d players across %d bucket(s) (merged=%d, history=%d, state=%d | elapsed=%.1fm | calls=%d (%.2f/s) | total=%d, public=%d, private=%d, missing=%d)",
             stats.staged_rows,
+            stats.buckets_touched,
             stats.players_merged,
             stats.history_rows_inserted,
             stats.sync_state_updated,
+            elapsed_s / 60.0,
+            api_calls,
+            rate,
             players_processed,
             public_players,
             private_players,
@@ -211,70 +219,135 @@ def sync_player_summaries(
         )
         buffer.clear()
 
-    assert players_client is not None
-    try:
-        for start in range(0, len(steamids), batch_size):
-            if max_calls is not None and api_calls >= max_calls:
-                logger.info("Reached --max-calls=%d; stopping cleanly.", max_calls)
-                break
-            if max_seconds is not None and (clock_fn() - start_clock) >= max_seconds:
-                logger.info("Reached --max-minutes=%.1f; stopping cleanly.", max_minutes)
-                break
-
-            chunk = steamids[start : start + batch_size]
-            summaries = players_client.fetch_player_summaries(chunk, batch_size=batch_size)
-            api_calls += 1
-
-            returned_by_id = {rec.steamid: rec for rec in summaries}
-            for sid in chunk:
-                rec = returned_by_id.get(sid)
-                if rec is None:
-                    buffer.append(snapshot_for_missing_player(sid))
-                    missing_players += 1
-                else:
-                    buffer.append(snapshot_from_summary(rec))
-                    if rec.is_profile_public:
-                        public_players += 1
-                    else:
-                        private_players += 1
-                players_processed += 1
-
-            if len(buffer) >= flush_size:
-                _flush()
-    except KeyboardInterrupt:
-        interrupted = True
-        logger.warning(
-            "Interrupted (Ctrl+C). Flushing %d buffered players before exiting...",
-            len(buffer),
-        )
-    finally:
-        if buffer:
-            _flush()
-
-    finished_at = now_fn()
-    if app_store is not None and not dry_run:
+    def _record_run(*, status: str, error_message: str | None = None) -> None:
+        if app_store is None or dry_run:
+            return
         app_store.record_run(
             PipelineRunRecord(
                 run_id=run_id,
                 pipeline_name=PIPELINE_NAME,
                 sync_mode="refresh_stale" if refresh_stale_days is not None else "unsynced_players",
                 started_at=started_at,
-                finished_at=finished_at,
-                status="interrupted" if interrupted else "success",
+                finished_at=now_fn(),
+                status=status,
                 if_modified_since_unix=None,
                 watermark_unix=None,
                 apps_fetched=players_processed,
                 apps_inserted=history_rows_inserted,
                 apps_updated=players_merged,
-                error_message=None,
+                error_message=error_message,
             )
         )
+
+    assert players_client is not None
+    wave_num = 0
+    try:
+        while not _budget_exhausted():
+            wave_num += 1
+            remaining_players = effective_limit - players_processed
+            if max_calls is not None:
+                remaining_players = min(remaining_players, (max_calls - api_calls) * batch_size)
+            wave_limit = min(effective_wave_size, remaining_players)
+            if wave_limit <= 0:
+                break
+
+            if candidate_ids is not None:
+                steamids = list(dict.fromkeys(str(s).strip() for s in candidate_ids if str(s).strip()))
+                steamids = steamids[:effective_limit]
+            else:
+                assert players_store is not None
+                if refresh_stale_days is not None:
+                    steamids = players_store.fetch_stale_player_ids(
+                        stale_days=refresh_stale_days,
+                        limit=wave_limit,
+                        bucket=bucket,
+                    )
+                    logger.info(
+                        "Wave %d: loaded %d stale player IDs (>%d days old, bucket=%s) from player_sync_state",
+                        wave_num,
+                        len(steamids),
+                        refresh_stale_days,
+                        bucket if bucket is not None else "all",
+                    )
+                else:
+                    steamids = players_store.fetch_unsynced_player_ids(
+                        limit=wave_limit,
+                        min_reviews=min_reviews,
+                        source=source,
+                        bucket=bucket,
+                    )
+                    logger.info(
+                        "Wave %d: loaded %d unsynced player IDs from player_sync_state (min_reviews=%d, source=%s, bucket=%s)",
+                        wave_num,
+                        len(steamids),
+                        min_reviews,
+                        source or "any",
+                        bucket if bucket is not None else "all",
+                    )
+
+            if not steamids:
+                break
+            candidates_fetched += len(steamids)
+
+            for start in range(0, len(steamids), batch_size):
+                if _budget_exhausted():
+                    break
+
+                chunk = steamids[start : start + batch_size]
+                summaries = players_client.fetch_player_summaries(chunk, batch_size=batch_size)
+                api_calls += 1
+
+                returned_by_id = {rec.steamid: rec for rec in summaries}
+                for sid in chunk:
+                    rec = returned_by_id.get(sid)
+                    if rec is None:
+                        buffer.append(snapshot_for_missing_player(sid))
+                        missing_players += 1
+                    else:
+                        buffer.append(snapshot_from_summary(rec))
+                        if rec.is_profile_public:
+                            public_players += 1
+                        else:
+                            private_players += 1
+                    players_processed += 1
+
+                if len(buffer) >= flush_size:
+                    _flush()
+
+            # Flush wave remainder before querying the next wave so synced IDs aren't re-fetched.
+            if buffer:
+                _flush()
+
+            if candidate_ids is not None or dry_run or len(steamids) < wave_limit:
+                break
+    except KeyboardInterrupt:
+        interrupted = True
+        logger.warning(
+            "Interrupted (Ctrl+C). Flushing %d buffered players before exiting...",
+            len(buffer),
+        )
+    except Exception as exc:
+        if buffer and not flush_failed:
+            try:
+                _flush()
+            except Exception as flush_exc:
+                logger.error("Failed to flush buffered players after error: %s", redact_secrets(str(flush_exc)))
+        try:
+            _record_run(status="failed", error_message=redact_secrets(str(exc))[:1000])
+        except Exception as rec_exc:
+            logger.error("Failed to record failed pipeline run: %s", redact_secrets(str(rec_exc)))
+        raise
+    finally:
+        if buffer and not flush_failed:
+            _flush()
+
+    _record_run(status="interrupted" if interrupted else "success")
 
     return PlayersSyncResult(
         run_id=run_id,
         seeded_from_reviews=seeded_reviews,
         seeded_from_friends=seeded_friends,
-        candidates_fetched=len(steamids),
+        candidates_fetched=candidates_fetched,
         api_calls=api_calls,
         players_processed=players_processed,
         public_players=public_players,
@@ -323,6 +396,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=str,
         default=None,
         help="Optional discovery source filter in player_sync_state (e.g. 'review' or 'friend').",
+    )
+    parser.add_argument(
+        "--bucket",
+        type=int,
+        default=None,
+        help="Optional steamid_bucket partition (0..999) to restrict this run to.",
     )
     parser.add_argument(
         "--refresh-stale-days",
@@ -429,6 +508,8 @@ def main(argv: list[str] | None = None) -> int:
             with SteamHttpClient(
                 settings.steam_api_key,
                 min_interval_seconds=args.interval,
+                max_retries=DEFAULT_MAX_RETRIES,
+                base_backoff_seconds=DEFAULT_BASE_BACKOFF_SECONDS,
             ) as http_client:
                 players_client = PlayersClient(http_client)
                 result = sync_player_summaries(
@@ -442,6 +523,7 @@ def main(argv: list[str] | None = None) -> int:
                     limit=args.limit,
                     min_reviews=args.min_reviews,
                     source=args.source,
+                    bucket=args.bucket,
                     refresh_stale_days=args.refresh_stale_days,
                     flush_size=args.flush_size,
                     max_calls=args.max_calls,

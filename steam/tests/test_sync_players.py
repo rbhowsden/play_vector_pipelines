@@ -20,6 +20,7 @@ from steam_scraper.bq_players_store import (  # noqa: E402
     build_seed_from_friends_sql,
     build_seed_from_reviews_sql,
     build_sync_state_update_from_staging_sql,
+    compute_steamid_bucket,
     friends_to_arrow_table,
     players_to_arrow_table,
     snapshot_for_missing_player,
@@ -97,6 +98,8 @@ class TestPlayersStoreAndSync(unittest.TestCase):
         seed_rev_sql = build_seed_from_reviews_sql("p.d.player_sync_state", "p.d.steam_reviews")
         self.assertIn("MERGE `p.d.player_sync_state`", seed_rev_sql)
         self.assertIn("'review'", seed_rev_sql)
+        self.assertIn("last_played_at", seed_rev_sql)
+        self.assertIn("steamid_bucket", seed_rev_sql)
         self.assertIn("ARRAY_CONCAT(T.sources, ['review'])", seed_rev_sql)
 
         seed_fr_sql = build_seed_from_friends_sql("p.d.player_sync_state", "p.d.steam_player_friends")
@@ -105,27 +108,34 @@ class TestPlayersStoreAndSync(unittest.TestCase):
         self.assertIn("ARRAY_CONCAT(T.sources, ['friend'])", seed_fr_sql)
 
         state_upd_sql = build_sync_state_update_from_staging_sql(
-            "p.d.player_sync_state", "p.d.steam_players_staging"
+            "p.d.player_sync_state", "p.d.steam_players_staging", buckets=[42]
         )
         self.assertIn("summary_synced_at = S.synced_at", state_upd_sql)
+        self.assertIn("AND T.steamid_bucket = 42", state_upd_sql)
 
         history_sql = build_players_history_insert_sql(
             "p.d.steam_players_history",
             "p.d.steam_players",
             "p.d.steam_players_staging",
+            buckets=[1, 2],
         )
         self.assertIn("'public_to_private'", history_sql)
         self.assertIn("'private_to_public'", history_sql)
+        self.assertIn("AND T.steamid_bucket IN (1, 2)", history_sql)
         self.assertIn("T.profile_hash IS DISTINCT FROM S.profile_hash", history_sql)
 
-        merge_sql = build_players_merge_sql("p.d.steam_players", "p.d.steam_players_staging")
+        merge_sql = build_players_merge_sql(
+            "p.d.steam_players", "p.d.steam_players_staging", buckets=[7]
+        )
         self.assertIn("last_synced_at = S.synced_at", merge_sql)
+        self.assertIn("AND T.steamid_bucket = 7", merge_sql)
         self.assertIn("first_seen_at", merge_sql)
 
         friends_sql = build_friends_merge_sql(
-            "p.d.steam_player_friends", "p.d.steam_player_friends_staging"
+            "p.d.steam_player_friends", "p.d.steam_player_friends_staging", buckets=[9]
         )
-        self.assertIn("ON T.steamid = S.steamid AND T.friend_steamid = S.friend_steamid", friends_sql)
+        self.assertIn("AND T.steamid_bucket = 9", friends_sql)
+        self.assertEqual(compute_steamid_bucket("76561198753620765"), 765)
 
     def test_seed_only_runs_both_seeders_without_calling_steam_api(self) -> None:
         store = MagicMock()
@@ -167,6 +177,7 @@ class TestPlayersStoreAndSync(unittest.TestCase):
         store.fetch_unsynced_player_ids.return_value = ids
         store.flush_players_batch.side_effect = lambda rows, *, synced_at: PlayersFlushStats(
             staged_rows=len(rows),
+            buckets_touched=1,
             history_rows_inserted=len(rows),
             players_merged=len(rows),
             sync_state_updated=len(rows),
@@ -192,6 +203,91 @@ class TestPlayersStoreAndSync(unittest.TestCase):
         self.assertEqual(result.players_merged, 200)
         self.assertEqual(result.history_rows_inserted, 200)
         self.assertEqual(store.flush_players_batch.call_count, 1)
+
+    def test_unpaired_surrogates_and_out_of_range_timestamps_serialize_safely(self) -> None:
+        now = datetime(2026, 12, 21, 5, 0, tzinfo=timezone.utc)
+        weird = PlayerSummaryRecord(
+            steamid="76561198000000001",
+            community_visibility_state=3,
+            is_profile_public=True,
+            profile_state=1,
+            persona_name="bad\ud83dsurrogate",
+            profile_url="https://steamcommunity.com/profiles/76561198000000001/",
+            avatar_hash="abc",
+            persona_state=0,
+            comment_permission=None,
+            real_name="real\udfffname",
+            primary_clan_id=None,
+            time_created_unix=99999999999999,
+            last_logoff_unix=100,
+            loc_country_code="US",
+            loc_state_code=None,
+            loc_city_id=None,
+        )
+        snap = snapshot_from_summary(weird)
+        table = players_to_arrow_table([snap], synced_at=now)
+        row = table.to_pylist()[0]
+        self.assertEqual(row["persona_name"], "bad?surrogate")
+        self.assertEqual(row["real_name"], "real?name")
+        self.assertIsNone(row["time_created"])
+        self.assertIsNone(row["last_logoff"])
+
+    def test_multi_wave_fetching_and_no_double_flush_on_error(self) -> None:
+        waves = [
+            [str(i) for i in range(1, 101)],
+            [str(i) for i in range(101, 201)],
+            [str(i) for i in range(201, 251)],
+        ]
+        client = MagicMock()
+        client.fetch_player_summaries.side_effect = lambda batch, *, batch_size=100: [
+            _make_summary(sid, vis=3) for sid in batch
+        ]
+        store = MagicMock()
+        store.fetch_unsynced_player_ids.side_effect = waves
+        store.flush_players_batch.side_effect = lambda rows, *, synced_at: PlayersFlushStats(
+            staged_rows=len(rows),
+            buckets_touched=1,
+            history_rows_inserted=len(rows),
+            players_merged=len(rows),
+            sync_state_updated=len(rows),
+        )
+        app_store = MagicMock()
+
+        result = sync_player_summaries(
+            players_client=client,
+            players_store=store,
+            app_store=app_store,
+            limit=250,
+            batch_size=100,
+            flush_size=100,
+            wave_size=100,
+        )
+        self.assertEqual(result.players_processed, 250)
+        self.assertEqual(store.fetch_unsynced_player_ids.call_count, 3)
+        self.assertEqual(store.flush_players_batch.call_count, 3)
+
+        # Verify a flush failure is NOT retried in finally and records status="failed".
+        failing_store = MagicMock()
+        failing_store.fetch_unsynced_player_ids.return_value = [str(i) for i in range(1, 101)]
+        failing_store.flush_players_batch.side_effect = RuntimeError("BQ quota error")
+        failing_app_store = MagicMock()
+
+        with self.assertRaises(RuntimeError):
+            sync_player_summaries(
+                players_client=client,
+                players_store=failing_store,
+                app_store=failing_app_store,
+                limit=100,
+                batch_size=100,
+                flush_size=100,
+                wave_size=100,
+            )
+
+        self.assertEqual(failing_store.flush_players_batch.call_count, 1)
+        failing_app_store.record_run.assert_called_once()
+        recorded = failing_app_store.record_run.call_args.args[0]
+        self.assertEqual(recorded.status, "failed")
+        self.assertIn("BQ quota error", recorded.error_message)
 
 
 if __name__ == "__main__":
