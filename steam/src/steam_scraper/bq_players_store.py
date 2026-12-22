@@ -75,6 +75,8 @@ def _format_bucket_filter(alias: str, buckets: Sequence[int] | None) -> str:
     if not buckets:
         return ""
     unique = sorted({int(b) for b in buckets})
+    if len(unique) > 200:
+        return ""
     if len(unique) == 1:
         return f" AND {alias}.steamid_bucket = {unique[0]}"
     joined = ", ".join(str(b) for b in unique)
@@ -267,6 +269,7 @@ _PLAYER_SYNC_STATE_BQ_SCHEMA = [
     bigquery.SchemaField("first_source", "STRING", mode="REQUIRED"),
     bigquery.SchemaField("sources", "STRING", mode="REPEATED"),
     bigquery.SchemaField("review_count", "INT64", mode="REQUIRED"),
+    bigquery.SchemaField("last_review_at", "TIMESTAMP", mode="NULLABLE"),
     bigquery.SchemaField("found_in_api", "BOOL", mode="NULLABLE"),
     bigquery.SchemaField("is_profile_public", "BOOL", mode="NULLABLE"),
     bigquery.SchemaField("owned_games_public", "BOOL", mode="NULLABLE"),
@@ -428,14 +431,15 @@ def friends_to_arrow_table(
 
 
 def build_seed_from_reviews_sql(sync_state_table_id: str, reviews_table_id: str) -> str:
-    """Idempotent MERGE seeding distinct `author_steamid`s from `steam_reviews`."""
+    """Idempotent MERGE seeding distinct `author_steamid`s, review counts, and `last_review_at`."""
     return f"""
     MERGE `{sync_state_table_id}` AS T
     USING (
         SELECT
             author_steamid AS steamid,
             COALESCE(MOD(ABS(SAFE_CAST(author_steamid AS INT64)), {NUM_STEAMID_BUCKETS}), 0) AS steamid_bucket,
-            COUNT(*) AS review_count
+            COUNT(*) AS review_count,
+            MAX(timestamp_created) AS last_review_at
         FROM `{reviews_table_id}`
         WHERE author_steamid IS NOT NULL AND author_steamid != ''
         GROUP BY author_steamid
@@ -443,10 +447,12 @@ def build_seed_from_reviews_sql(sync_state_table_id: str, reviews_table_id: str)
     ON T.steamid_bucket = S.steamid_bucket AND T.steamid = S.steamid
     WHEN MATCHED AND (
         T.review_count != S.review_count
+        OR T.last_review_at IS DISTINCT FROM S.last_review_at
         OR NOT ('review' IN UNNEST(T.sources))
     ) THEN
         UPDATE SET
             review_count = S.review_count,
+            last_review_at = S.last_review_at,
             sources = IF(
                 'review' IN UNNEST(T.sources),
                 T.sources,
@@ -460,6 +466,7 @@ def build_seed_from_reviews_sql(sync_state_table_id: str, reviews_table_id: str)
             first_source,
             sources,
             review_count,
+            last_review_at,
             found_in_api,
             is_profile_public,
             owned_games_public,
@@ -477,6 +484,7 @@ def build_seed_from_reviews_sql(sync_state_table_id: str, reviews_table_id: str)
             'review',
             ['review'],
             S.review_count,
+            S.last_review_at,
             NULL,
             NULL,
             NULL,
@@ -514,6 +522,7 @@ def build_seed_from_friends_sql(sync_state_table_id: str, friends_table_id: str)
             first_source,
             sources,
             review_count,
+            last_review_at,
             found_in_api,
             is_profile_public,
             owned_games_public,
@@ -531,6 +540,7 @@ def build_seed_from_friends_sql(sync_state_table_id: str, friends_table_id: str)
             'friend',
             ['friend'],
             0,
+            NULL,
             NULL,
             NULL,
             NULL,
@@ -570,6 +580,7 @@ def build_sync_state_update_from_staging_sql(
             first_source,
             sources,
             review_count,
+            last_review_at,
             found_in_api,
             is_profile_public,
             owned_games_public,
@@ -587,6 +598,7 @@ def build_sync_state_update_from_staging_sql(
             'direct',
             ['direct'],
             0,
+            NULL,
             S.found_in_api,
             S.is_profile_public,
             NULL,
@@ -883,10 +895,16 @@ class BigQueryPlayersStore:
         *,
         limit: int,
         min_reviews: int = 0,
+        active_days: int | None = None,
         source: str | None = None,
         bucket: int | None = None,
+        group_by_bucket: bool = False,
     ) -> list[str]:
-        """Return unsynced players grouped by `steamid_bucket` so MERGEs prune 99%+ of partitions."""
+        """Return unsynced players prioritized by most recent review (`last_review_at DESC`).
+
+        Pass `group_by_bucket=True` (ideally paired with `active_days=90`) to cluster
+        flushes into 1-2 `steamid_bucket` partitions at very large table sizes.
+        """
         where_clauses = ["summary_synced_at IS NULL"]
         params: list[bigquery.ScalarQueryParameter] = [
             bigquery.ScalarQueryParameter("limit", "INT64", limit),
@@ -897,15 +915,25 @@ class BigQueryPlayersStore:
         if min_reviews > 0:
             where_clauses.append("review_count >= @min_reviews")
             params.append(bigquery.ScalarQueryParameter("min_reviews", "INT64", min_reviews))
+        if active_days is not None:
+            where_clauses.append(
+                "last_review_at >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL @active_days DAY)"
+            )
+            params.append(bigquery.ScalarQueryParameter("active_days", "INT64", active_days))
         if source:
             where_clauses.append("@source IN UNNEST(sources)")
             params.append(bigquery.ScalarQueryParameter("source", "STRING", source))
 
+        order_clause = (
+            "steamid_bucket ASC, last_review_at DESC NULLS LAST, steamid ASC"
+            if group_by_bucket
+            else "last_review_at DESC NULLS LAST, review_count DESC, steamid ASC"
+        )
         sql = f"""
         SELECT steamid
         FROM `{self.sync_state_table_id}`
         WHERE {' AND '.join(where_clauses)}
-        ORDER BY steamid_bucket ASC, review_count DESC, steamid ASC
+        ORDER BY {order_clause}
         LIMIT @limit
         """
         job_config = bigquery.QueryJobConfig(query_parameters=params)

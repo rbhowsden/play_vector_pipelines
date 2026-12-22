@@ -98,6 +98,8 @@ class TestPlayersStoreAndSync(unittest.TestCase):
         seed_rev_sql = build_seed_from_reviews_sql("p.d.player_sync_state", "p.d.steam_reviews")
         self.assertIn("MERGE `p.d.player_sync_state`", seed_rev_sql)
         self.assertIn("'review'", seed_rev_sql)
+        self.assertIn("last_review_at", seed_rev_sql)
+        self.assertIn("MAX(timestamp_created) AS last_review_at", seed_rev_sql)
         self.assertIn("last_played_at", seed_rev_sql)
         self.assertIn("steamid_bucket", seed_rev_sql)
         self.assertIn("ARRAY_CONCAT(T.sources, ['review'])", seed_rev_sql)

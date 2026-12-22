@@ -67,6 +67,47 @@ class TestHttpClient(unittest.TestCase):
         self.assertNotIn("SECRET_KEY", str(ctx.exception))
         self.assertEqual(sleeps, [])
 
+    def test_adaptive_pacing_slows_on_429_and_recovers_after_clean_streak(self) -> None:
+        session = MagicMock()
+        session.headers = {}
+        session.get.side_effect = [
+            _mock_response(429, headers={"Retry-After": "1"}),
+            _mock_response(429, headers={"Retry-After": "1"}),
+            _mock_response(200, payload={"ok": 1}),
+            _mock_response(200, payload={"ok": 2}),
+            _mock_response(200, payload={"ok": 3}),
+            _mock_response(200, payload={"ok": 4}),
+        ]
+        now = [0.0]
+
+        def fake_sleep(seconds: float) -> None:
+            now[0] += seconds
+
+        client = SteamHttpClient(
+            "SECRET_KEY",
+            min_interval_seconds=1.0,
+            max_interval_seconds=5.0,
+            backoff_factor=1.5,
+            soft_backoff_step_seconds=0.25,
+            recovery_streak=3,
+            recovery_factor=0.8,
+            session=session,
+            sleep_fn=fake_sleep,
+            clock_fn=lambda: now[0],
+        )
+
+        # Call 1 hits attempt-0 429 (+0.25 -> 1.25s) then attempt-1 429 (*1.5 -> 1.875s).
+        client.get_json("https://api.steampowered.com/test")
+        self.assertEqual(client.current_interval_seconds, 1.875)
+
+        # Next 2 clean calls stay at 1.875s; 3rd clean call triggers *0.8 recovery -> 1.5s.
+        client.get_json("https://api.steampowered.com/test")
+        self.assertEqual(client.current_interval_seconds, 1.875)
+        client.get_json("https://api.steampowered.com/test")
+        self.assertEqual(client.current_interval_seconds, 1.875)
+        client.get_json("https://api.steampowered.com/test")
+        self.assertEqual(client.current_interval_seconds, 1.5)
+
 
 class TestAppListClient(unittest.TestCase):
     def test_paginates_and_deduplicates_apps(self) -> None:

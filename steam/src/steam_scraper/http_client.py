@@ -41,6 +41,12 @@ class SteamHttpClient:
         api_key: str,
         *,
         min_interval_seconds: float = 1.0,
+        adaptive_pacing: bool = True,
+        max_interval_seconds: float = 10.0,
+        backoff_factor: float = 1.25,
+        soft_backoff_step_seconds: float = 0.25,
+        recovery_streak: int = 25,
+        recovery_factor: float = 0.90,
         timeout_seconds: float = 30.0,
         max_retries: int = 5,
         base_backoff_seconds: float = 2.0,
@@ -50,6 +56,14 @@ class SteamHttpClient:
     ) -> None:
         self._api_key = api_key
         self._min_interval = min_interval_seconds
+        self._current_interval = min_interval_seconds
+        self._adaptive_pacing = adaptive_pacing
+        self._max_interval = max(max_interval_seconds, min_interval_seconds)
+        self._backoff_factor = backoff_factor
+        self._soft_backoff_step = soft_backoff_step_seconds
+        self._recovery_streak = recovery_streak
+        self._recovery_factor = recovery_factor
+        self._consecutive_ok = 0
         self._timeout = timeout_seconds
         self._max_retries = max_retries
         self._base_backoff = base_backoff_seconds
@@ -59,6 +73,42 @@ class SteamHttpClient:
         self._sleep = sleep_fn
         self._clock = clock_fn
         self._last_request_at: float | None = None
+
+    @property
+    def current_interval_seconds(self) -> float:
+        return self._current_interval
+
+    def _on_rate_limited(self, *, attempt: int) -> None:
+        if not self._adaptive_pacing:
+            return
+        self._consecutive_ok = 0
+        if attempt == 0:
+            bumped = self._current_interval + self._soft_backoff_step
+        else:
+            bumped = max(
+                self._current_interval * self._backoff_factor,
+                self._current_interval + self._soft_backoff_step,
+            )
+        self._current_interval = min(self._max_interval, round(bumped, 3))
+
+    def _on_clean_success(self) -> None:
+        if not self._adaptive_pacing or self._current_interval <= self._min_interval:
+            return
+        self._consecutive_ok += 1
+        if self._consecutive_ok >= self._recovery_streak:
+            self._consecutive_ok = 0
+            relaxed = min(
+                self._current_interval * self._recovery_factor,
+                self._current_interval - 0.05,
+            )
+            next_interval = max(self._min_interval, round(relaxed, 3))
+            if next_interval != self._current_interval:
+                self._current_interval = next_interval
+                logger.info(
+                    "Adaptive pacing: %d clean responses; relaxing interval to %.2fs",
+                    self._recovery_streak,
+                    self._current_interval,
+                )
 
     def __enter__(self) -> SteamHttpClient:
         return self
@@ -71,10 +121,10 @@ class SteamHttpClient:
             self._session.close()
 
     def _pace(self) -> None:
-        if self._min_interval <= 0 or self._last_request_at is None:
+        if self._current_interval <= 0 or self._last_request_at is None:
             return
         elapsed = self._clock() - self._last_request_at
-        remaining = self._min_interval - elapsed
+        remaining = self._current_interval - elapsed
         if remaining > 0:
             self._sleep(remaining)
 
@@ -104,7 +154,8 @@ class SteamHttpClient:
 
         last_error: Exception | None = None
         for attempt in range(self._max_retries + 1):
-            self._pace()
+            if attempt == 0:
+                self._pace()
             self._last_request_at = self._clock()
             try:
                 resp = self._session.get(url, params=query, timeout=self._timeout)
@@ -139,17 +190,23 @@ class SteamHttpClient:
                         f"Expected JSON object from {url}, got {type(data).__name__}",
                         status_code=resp.status_code,
                     )
+                if attempt == 0:
+                    self._on_clean_success()
                 return data
+
+            if resp.status_code == 429:
+                self._on_rate_limited(attempt=attempt)
 
             if resp.status_code in _RETRYABLE_STATUS_CODES and attempt < self._max_retries:
                 delay = self._backoff_seconds(attempt, resp.headers.get("Retry-After"))
                 logger.warning(
-                    "Steam API HTTP %d from %s (attempt %d/%d); retrying in %.1fs",
+                    "Steam API HTTP %d from %s (attempt %d/%d); retrying in %.1fs (pacing=%.2fs)",
                     resp.status_code,
                     url,
                     attempt + 1,
                     self._max_retries + 1,
                     delay,
+                    self._current_interval,
                 )
                 self._sleep(delay)
                 continue

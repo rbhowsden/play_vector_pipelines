@@ -70,8 +70,10 @@ def sync_player_summaries(
     seed_only: bool = False,
     limit: int = DEFAULT_PLAYER_LIMIT,
     min_reviews: int = 0,
+    active_days: int | None = None,
     source: str | None = None,
     bucket: int | None = None,
+    group_by_bucket: bool = False,
     refresh_stale_days: int | None = None,
     batch_size: int = MAX_SUMMARIES_PER_CALL,
     flush_size: int = DEFAULT_FLUSH_SIZE,
@@ -202,8 +204,10 @@ def sync_player_summaries(
         history_rows_inserted += stats.history_rows_inserted
         elapsed_s = max(0.001, clock_fn() - start_clock)
         rate = api_calls / elapsed_s
+        pacing = getattr(getattr(players_client, "_http", None), "current_interval_seconds", None)
+        pacing_str = f" | pacing={pacing:.2f}s" if isinstance(pacing, (int, float)) else ""
         logger.info(
-            "Flushed %d players across %d bucket(s) (merged=%d, history=%d, state=%d | elapsed=%.1fm | calls=%d (%.2f/s) | total=%d, public=%d, private=%d, missing=%d)",
+            "Flushed %d players across %d bucket(s) (merged=%d, history=%d, state=%d | elapsed=%.1fm | calls=%d (%.2f/s)%s | total=%d, public=%d, private=%d, missing=%d)",
             stats.staged_rows,
             stats.buckets_touched,
             stats.players_merged,
@@ -212,6 +216,7 @@ def sync_player_summaries(
             elapsed_s / 60.0,
             api_calls,
             rate,
+            pacing_str,
             players_processed,
             public_players,
             private_players,
@@ -273,16 +278,20 @@ def sync_player_summaries(
                     steamids = players_store.fetch_unsynced_player_ids(
                         limit=wave_limit,
                         min_reviews=min_reviews,
+                        active_days=active_days,
                         source=source,
                         bucket=bucket,
+                        group_by_bucket=group_by_bucket,
                     )
                     logger.info(
-                        "Wave %d: loaded %d unsynced player IDs from player_sync_state (min_reviews=%d, source=%s, bucket=%s)",
+                        "Wave %d: loaded %d unsynced player IDs by recency (active_days=%s, min_reviews=%d, source=%s, bucket=%s, group_by_bucket=%s)",
                         wave_num,
                         len(steamids),
+                        active_days if active_days is not None else "all",
                         min_reviews,
                         source or "any",
                         bucket if bucket is not None else "all",
+                        group_by_bucket,
                     )
 
             if not steamids:
@@ -392,6 +401,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Minimum review_count in player_sync_state to include (default: 0 = all).",
     )
     parser.add_argument(
+        "--active-days",
+        type=int,
+        default=None,
+        help="Only include players whose last_review_at is within the last N days (e.g. 30 or 90).",
+    )
+    parser.add_argument(
         "--source",
         type=str,
         default=None,
@@ -402,6 +417,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help="Optional steamid_bucket partition (0..999) to restrict this run to.",
+    )
+    parser.add_argument(
+        "--group-by-bucket",
+        action="store_true",
+        help="Order within steamid_bucket partitions (best paired with --active-days to maximize partition pruning).",
     )
     parser.add_argument(
         "--refresh-stale-days",
@@ -522,8 +542,10 @@ def main(argv: list[str] | None = None) -> int:
                     seed_only=False,
                     limit=args.limit,
                     min_reviews=args.min_reviews,
+                    active_days=args.active_days,
                     source=args.source,
                     bucket=args.bucket,
+                    group_by_bucket=args.group_by_bucket,
                     refresh_stale_days=args.refresh_stale_days,
                     flush_size=args.flush_size,
                     max_calls=args.max_calls,
