@@ -138,6 +138,7 @@ class ReviewsClient:
         languages: Sequence[str] = ("all",),
         num_per_page: int = 100,
         purchase_type: int = PURCHASE_TYPE_ALL,
+        include_key: bool = False,
     ) -> None:
         if not (1 <= num_per_page <= 100):
             raise ValueError("num_per_page must be between 1 and 100.")
@@ -145,6 +146,7 @@ class ReviewsClient:
         self._languages = list(languages)
         self._num_per_page = num_per_page
         self._purchase_type = int(purchase_type)
+        self._include_key = bool(include_key)
 
     def fetch_page(
         self,
@@ -168,7 +170,7 @@ class ReviewsClient:
         data = self._http.get_json(
             GET_APP_REVIEWS_URL,
             params={"input_json": json.dumps(payload, separators=(",", ":"))},
-            include_key=True,
+            include_key=self._include_key,
         )
         response = data.get("response")
         if not isinstance(response, dict):

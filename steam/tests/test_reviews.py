@@ -128,6 +128,7 @@ class TestReviewsClientAndSchemas(unittest.TestCase):
         self.assertIsNone(page.next_cursor)
         sent_payload = json.loads(http.get_json.call_args.kwargs["params"]["input_json"])
         self.assertEqual(sent_payload["purchase_type"], PURCHASE_TYPE_ALL)
+        self.assertFalse(http.get_json.call_args.kwargs["include_key"])
 
     def test_fetch_page_stops_on_first_page_when_total_matching_reached(self) -> None:
         http = MagicMock()
