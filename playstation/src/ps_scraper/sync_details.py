@@ -30,30 +30,36 @@ def sync_details(
 
     concept_ids = store.get_concept_ids_for_details(only_dirty=only_dirty, limit=limit)
     logger.info(
-        "Syncing concept details (%s): %d concept(s), batch_size=%d",
+        "Syncing concept slices (%s): %d concept(s), batch_size=%d",
         sync_mode,
         len(concept_ids),
         effective_batch_size,
     )
 
     total_fetched = 0
-    total_inserted = 0
-    total_updated = 0
+    total_games_inserted = 0
+    total_pricing_changes = 0
+    total_subscriptions_changes = 0
+    total_ratings_changes = 0
     total_errors = 0
-    buffer: list[dict[str, Any]] = []
+    buffer: list[dict[str, dict[str, Any]]] = []
 
     def flush() -> None:
-        nonlocal total_inserted, total_updated
+        nonlocal total_games_inserted, total_pricing_changes, total_subscriptions_changes, total_ratings_changes
         if not buffer:
             return
-        ins, upd = store.merge_concept_details(buffer)
-        total_inserted += ins
-        total_updated += upd
+        res = store.merge_concept_slices(buffer)
+        total_games_inserted += res["games_inserted"]
+        total_pricing_changes += res["pricing_changes"]
+        total_subscriptions_changes += res["subscriptions_changes"]
+        total_ratings_changes += res["ratings_changes"]
         logger.info(
-            "Flushed %d concepts -> inserted=%d changed=%d (cumulative fetched=%d)",
+            "Flushed %d concepts -> new_games=%d pricing_changes=%d sub_changes=%d ratings_changes=%d (cumulative fetched=%d)",
             len(buffer),
-            ins,
-            upd,
+            res["games_inserted"],
+            res["pricing_changes"],
+            res["subscriptions_changes"],
+            res["ratings_changes"],
             total_fetched,
         )
         buffer.clear()
@@ -72,10 +78,10 @@ def sync_details(
                 )
 
             for raw in raw_items:
-                parsed = parse_concept(raw, now)
-                if not parsed["fetch_success"]:
+                slices = parse_concept(raw, now)
+                if not slices["game"]["fetch_success"]:
                     total_errors += 1
-                buffer.append(parsed)
+                buffer.append(slices)
                 total_fetched += 1
 
             if len(buffer) >= flush_size:
@@ -90,13 +96,15 @@ def sync_details(
             finished_at=datetime.now(timezone.utc),
             status="success",
             items_fetched=total_fetched,
-            items_inserted=total_inserted,
-            items_updated=total_updated,
+            items_inserted=total_games_inserted,
+            items_updated=total_pricing_changes + total_subscriptions_changes + total_ratings_changes,
         )
         return {
             "fetched": total_fetched,
-            "inserted": total_inserted,
-            "updated": total_updated,
+            "games_inserted": total_games_inserted,
+            "pricing_changes": total_pricing_changes,
+            "subscriptions_changes": total_subscriptions_changes,
+            "ratings_changes": total_ratings_changes,
             "errors": total_errors,
         }
     except KeyboardInterrupt:
@@ -109,8 +117,8 @@ def sync_details(
             finished_at=datetime.now(timezone.utc),
             status="interrupted",
             items_fetched=total_fetched,
-            items_inserted=total_inserted,
-            items_updated=total_updated,
+            items_inserted=total_games_inserted,
+            items_updated=total_pricing_changes + total_subscriptions_changes + total_ratings_changes,
             error_message="KeyboardInterrupt",
         )
         raise
@@ -122,8 +130,8 @@ def sync_details(
             finished_at=datetime.now(timezone.utc),
             status="failed",
             items_fetched=total_fetched,
-            items_inserted=total_inserted,
-            items_updated=total_updated,
+            items_inserted=total_games_inserted,
+            items_updated=total_pricing_changes + total_subscriptions_changes + total_ratings_changes,
             error_message=f"{type(exc).__name__}: {exc}",
         )
         raise

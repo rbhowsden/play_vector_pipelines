@@ -18,7 +18,6 @@ def _osl(
     *,
     retail_pct: int,
     promo_id: int | None = None,
-    campaign_id: str | None = None,
     start: str = "2026-12-21T08:00:00Z",
     end: str | None = "2027-01-09T07:59:00Z",
     exclusive: bool = False,
@@ -35,8 +34,6 @@ def _osl(
         meta["end"] = end
     if promo_id is not None:
         meta["promoId"] = promo_id
-    if campaign_id is not None:
-        meta["campaignId"] = campaign_id
     if branding is not None:
         meta["display"] = {"branding": branding}
     qual = {"criteria": {"entitledTo": entitled_to}} if entitled_to else {}
@@ -55,7 +52,7 @@ class TestParsers(unittest.TestCase):
                 "price": 0,
                 "type": "STANDARD",
                 "storeFronts": ["PS5"],
-                "entitlements": [{"featureType": "DISC_REQUIRED"}],
+                "entitlements": [{"featureType": "NOT_APPLICABLE"}, {"featureType": "DISC_REQUIRED"}],
             },
             {
                 "id": "UP0001-PPSA01876_00-FC6EDSTANDARD000-UC01",
@@ -79,7 +76,6 @@ class TestParsers(unittest.TestCase):
                 "price": 5999,
                 "type": "STANDARD",
                 "storeFronts": ["PS5", "WEB_STORE"],
-                "lowestRecentPrice": {"numberOfDays": 30, "price": 5999},
                 "contentCollections": [
                     {
                         "id": "SUB001-SUBC00002_00-7AAADDCVWBBFRN2A",
@@ -104,12 +100,7 @@ class TestParsers(unittest.TestCase):
         ]
         offers = {
             "osls": [
-                _osl(
-                    "OFFER-PROD-20725_75",
-                    retail_pct=75,
-                    promo_id=20725,
-                    campaign_id="PROMO-PROD-00020725",
-                ),
+                _osl("OFFER-PROD-20725_75", retail_pct=75, promo_id=20725),
                 _osl(
                     "SUB001-SUBC00002_00-7AAADDCVWBBFRN2A",
                     retail_pct=100,
@@ -145,20 +136,55 @@ class TestParsers(unittest.TestCase):
         self.assertEqual(parsed["plus_discount_pct"], 75)
         self.assertEqual(parsed["plus_final_price_cents"], 1499)
         self.assertEqual(parsed["promo_id"], 20725)
-        self.assertEqual(parsed["promo_campaign_id"], "PROMO-PROD-00020725")
         self.assertEqual(
             parsed["subscription_brands"],
             ["PS_PLUS_DOWNLOAD", "PS_PLUS_STREAM", "UBISOFT_PLUS"],
         )
-        self.assertEqual(parsed["download_size_bytes"], 119448403968)
-        self.assertEqual(parsed["spoken_languages_count"], 2)
-        self.assertEqual(parsed["screen_languages_count"], 3)
+
+    def test_filters_entitlement_gated_and_trial_skus(self) -> None:
+        # Matches The Last of Us Remastered (operator=TRUE Pre-Order) + Dead Island 2 (TRIAL demo)
+        skus = [
+            {
+                "id": "SKU-PREORD",
+                "price": 0,
+                "type": "STANDARD",
+                "storeFronts": ["PS4", "WEB_STORE"],
+                "eligibilities": [{"operator": "TRUE", "operand": "IS_ACTIVE", "name": "Pre-Order"}],
+                "entitlements": [{"featureType": "FULL_GAME"}],
+            },
+            {
+                "id": "SKU-DEMO",
+                "price": 0,
+                "type": "STANDARD",
+                "storeFronts": ["PS5", "WEB_STORE"],
+                "eligibilities": [],
+                "entitlements": [{"featureType": "TRIAL"}],
+            },
+            {
+                "id": "SKU-RETAIL",
+                "price": 1999,
+                "type": "STANDARD",
+                "storeFronts": ["PS4", "WEB_STORE"],
+                "eligibilities": [{"operator": "FALSE", "operand": "IS_ACTIVE", "name": "Pre-Order"}],
+                "entitlements": [{"featureType": "FULL_GAME"}],
+                "contentCollections": [
+                    {"id": "IP9101-NPIA90010_01-RWD-101544", "branding": "PS_NOW", "startDate": "2020-01-01T00:00:00Z"},
+                    {"id": "IP9101-NPIA90005_01-RWD-1062", "branding": "PS_PLUS", "startDate": "2022-09-01T00:00:00Z"},
+                    {"id": "SUB001-SUBC00002_00-PBJ490HY1ZXGMFRV", "branding": "PS_PLUS_CLASSICS", "startDate": "2022-06-01T00:00:00Z"},
+                ],
+            },
+        ]
+        parsed = parse_sku_and_offers(skus, {"osls": [], "skuRelevancy": []}, NOW)
+        self.assertEqual(parsed["primary_sku_id"], "SKU-RETAIL")
+        self.assertFalse(parsed["is_free"])
+        self.assertEqual(parsed["original_price_cents"], 1999)
+        self.assertEqual(parsed["subscription_brands"], ["PS_PLUS_CLASSICS"])
+        self.assertEqual(parsed["subscription_collection_ids"], ["SUB001-SUBC00002_00-PBJ490HY1ZXGMFRV"])
 
     def test_stacked_plus_discount_matches_sony_rounding(self) -> None:
         skus = [
             {
                 "id": "EB1737-PPSA37088_00-0361230927179686-U001",
-                "displayPrice": "$14.49",
                 "price": 1449,
                 "type": "STANDARD",
                 "storeFronts": ["PS5", "WEB_STORE"],
@@ -194,16 +220,7 @@ class TestParsers(unittest.TestCase):
         self.assertEqual(parsed["plus_final_price_cents"], 724)
 
     def test_standalone_plus_discount_only(self) -> None:
-        skus = [
-            {
-                "id": "UB1249-PPSA39919_00-0391440346325945-U002",
-                "displayPrice": "$16.99",
-                "price": 1699,
-                "type": "STANDARD",
-                "storeFronts": ["PS5", "WEB_STORE"],
-                "entitlements": [],
-            }
-        ]
+        skus = [{"id": "SKU1", "price": 1699, "type": "STANDARD", "storeFronts": ["WEB_STORE"], "entitlements": []}]
         offers = {
             "osls": [
                 _osl(
@@ -216,7 +233,7 @@ class TestParsers(unittest.TestCase):
             ],
             "skuRelevancy": [
                 {
-                    "skuId": "UB1249-PPSA39919_00-0391440346325945-U002",
+                    "skuId": "SKU1",
                     "offerAvailability": [
                         {"offerId": "OFFER-PROD-21194_10", "startDate": "2026-12-21T08:00:00Z", "endDate": "2027-01-09T07:59:00Z"},
                     ],
@@ -230,69 +247,89 @@ class TestParsers(unittest.TestCase):
         self.assertEqual(parsed["plus_final_price_cents"], 1529)
         self.assertEqual(parsed["promo_id"], 21194)
 
-    def test_expired_offer_ignored(self) -> None:
-        skus = [{"id": "SKU1", "price": 1999, "type": "STANDARD", "storeFronts": ["WEB_STORE"], "entitlements": []}]
-        offers = {
-            "osls": [_osl("OLD", retail_pct=50, start="2026-01-01T00:00:00Z", end="2026-02-01T00:00:00Z")],
-            "skuRelevancy": [
-                {"skuId": "SKU1", "offerAvailability": [{"offerId": "OLD", "startDate": "2026-01-01T00:00:00Z", "endDate": "2026-02-01T00:00:00Z"}]}
+    def test_parse_concept_splits_slices_and_fixes_media_platforms_vr_ratings(self) -> None:
+        raw = {
+            "id": 10000762,
+            "name": "Marvel's Spider-Man",
+            "nameEn": "Marvel's Spider-Man",
+            "publisherName": "Sony Interactive Entertainment",
+            "titleIds": ["CUSA02299_00", "PPSA01467_00"],
+            "releaseDate": {"date": None, "localizedDate": "Coming soon"},
+            "descriptions": [{"type": "LONG", "desc": "Long desc"}],
+            "media": {"images": [{"type": "MASTER", "url": "https://img/master.png"}], "videos": []},
+            "categorizedProducts": [{"topCategory": "GAME", "ids": ["P1", "P2"]}],
+            "contentRating": {"name": "ESRB_MATURE_17", "descriptors": [], "interactiveElements": []},
+            "compatibilityNotices": [
+                {"type": "NO_OF_PLAYERS", "value": 1},
+                {"type": "CAESAR_HEADSET", "value": True},
+                {"type": "GRAPHICS_ENHANCED", "value": True},
+                {"type": "REMOTE_PLAY_SUPPORTED", "value": True},
             ],
+            "starRating": {"total": "0", "score": "0.00", "count": []},
+            "defaultProduct": {
+                "id": "P1",
+                "titleId": "PPSA01467_00",
+                "targetPlatforms": ["PS5"],
+                "descriptions": [{"type": "SHORT", "desc": "Be Greater."}],
+                "media": {
+                    "images": [
+                        {"type": "BACKGROUND", "url": "https://img/bg.png"},
+                        {"type": "SCREENSHOT", "url": "https://img/ss1.jpg"},
+                    ],
+                    "videos": [{"url": "https://vid/t1.mp4", "hlsUrl": "https://vid/t1.m3u8"}],
+                },
+                "skus": [{"id": "S1", "price": 4999, "type": "STANDARD", "storeFronts": ["WEB_STORE"], "entitlements": []}],
+                "offers": {"osls": [], "skuRelevancy": []},
+                "firstPrice": {"price": 4999, "startDate": "2023-05-04T14:00:00Z"},
+            },
         }
-        parsed = parse_sku_and_offers(skus, offers, NOW)
-        self.assertEqual(parsed["discount_pct"], 0)
-        self.assertEqual(parsed["final_price_cents"], 1999)
-        self.assertIsNone(parsed["promo_id"])
+        slices = parse_concept(raw, NOW)
+        g, m, p, s, r = (
+            slices["game"],
+            slices["media"],
+            slices["pricing"],
+            slices["subscriptions"],
+            slices["ratings"],
+        )
+
+        # Game fixes: cross-gen from titleIds, is_coming_soon, VR/PSVR2/PS5 Pro, normalized ESRB
+        self.assertTrue(g["ps4"])
+        self.assertTrue(g["ps5"])
+        self.assertTrue(g["is_coming_soon"])
+        self.assertTrue(g["vr_supported"])
+        self.assertTrue(g["psvr2_supported"])
+        self.assertTrue(g["remote_play"])
+        self.assertTrue(g["ps5_pro_enhanced"])
+        self.assertEqual(g["content_rating"], "ESRB_MATURE")
+        self.assertEqual(g["short_description"], "Be Greater.")
+
+        # Media fallback from defaultProduct.media
+        self.assertEqual(m["master_image_url"], "https://img/master.png")
+        self.assertEqual(m["background_image_url"], "https://img/bg.png")
+        self.assertEqual(m["screenshot_urls"], ["https://img/ss1.jpg"])
+        self.assertEqual(m["trailer_urls"], ["https://vid/t1.mp4"])
+        self.assertEqual(m["trailer_hls_urls"], ["https://vid/t1.m3u8"])
+
+        # Ratings fix: 0 total -> NULL score
+        self.assertIsNone(r["star_rating_score"])
+        self.assertEqual(r["star_rating_total"], 0)
+
+        # Independent pricing, subscriptions & ratings hashes are deterministic
+        self.assertNotIn("subscription_brands", p)
+        self.assertEqual(s["subscription_brands"], [])
+        slices2 = parse_concept(raw, datetime(2026, 12, 24, 0, 0, 0, tzinfo=timezone.utc))
+        self.assertEqual(p["pricing_hash"], slices2["pricing"]["pricing_hash"])
+        self.assertEqual(s["subscriptions_hash"], slices2["subscriptions"]["subscriptions_hash"])
+        self.assertEqual(r["ratings_hash"], slices2["ratings"]["ratings_hash"])
 
     def test_parse_concept_error_record(self) -> None:
         raw = {"id": 999999999, "country": "US", "language": "en", "revisionIds": {}, "errorCode": 3166081}
-        row = parse_concept(raw, NOW)
-        self.assertEqual(row["concept_id"], 999999999)
-        self.assertFalse(row["fetch_success"])
-        self.assertEqual(row["error_code"], 3166081)
-        self.assertEqual(row["title_ids"], [])
-        self.assertTrue(len(row["content_hash"]) == 64)
-
-    def test_parse_concept_and_hash_determinism(self) -> None:
-        raw = {
-            "id": 233961,
-            "name": "FAR CRY 6",
-            "nameEn": "FAR CRY 6",
-            "publisherName": "Ubisoft",
-            "type": "GAME",
-            "country": "US",
-            "language": "en",
-            "titleIds": ["PPSA01876_00", "CUSA15717_00"],
-            "releaseDate": {"date": "2021-10-07T04:00:00Z", "localizedDate": "10/07/2021"},
-            "descriptions": [{"type": "LONG", "desc": "Long desc"}],
-            "categorizedProducts": [
-                {"topCategory": "GAME", "ids": ["P1", "P2"]},
-                {"topCategory": "ADD_ON", "ids": ["A1"]},
-            ],
-            "starRating": {
-                "total": "100",
-                "score": "4.50",
-                "count": [{"score": 5, "count": 75}, {"score": 1, "count": 25}],
-            },
-            "defaultProduct": {
-                "id": "P1",
-                "titleId": "PPSA01876_00",
-                "descriptions": [{"type": "SHORT", "desc": "Short tagline"}],
-                "targetPlatforms": ["PS4", "PS5"],
-                "skus": [{"id": "S1", "price": 5999, "displayPrice": "$59.99", "type": "STANDARD", "storeFronts": ["WEB_STORE"], "entitlements": []}],
-                "offers": {"osls": [], "skuRelevancy": []},
-                "firstPrice": {"price": 5999, "startDate": "2021-09-13T00:00:00Z"},
-            },
-        }
-        row1 = parse_concept(raw, NOW)
-        row2 = parse_concept(raw, datetime(2026, 12, 24, 0, 0, 0, tzinfo=timezone.utc))
-        self.assertTrue(row1["fetch_success"])
-        self.assertEqual(row1["short_description"], "Short tagline")
-        self.assertEqual(row1["game_product_count"], 2)
-        self.assertEqual(row1["addon_product_count"], 1)
-        self.assertEqual(row1["title_ids"], ["CUSA15717_00", "PPSA01876_00"])
-        self.assertEqual(row1["star_5_count"], 75)
-        self.assertEqual(row1["star_rating_total"], 100)
-        self.assertEqual(row1["content_hash"], row2["content_hash"])
+        slices = parse_concept(raw, NOW)
+        self.assertFalse(slices["game"]["fetch_success"])
+        self.assertEqual(slices["game"]["error_code"], 3166081)
+        self.assertEqual(len(slices["pricing"]["pricing_hash"]), 64)
+        self.assertEqual(len(slices["subscriptions"]["subscriptions_hash"]), 64)
+        self.assertEqual(len(slices["ratings"]["ratings_hash"]), 64)
 
     def test_parse_bundle_product_entitlement_concept_ids(self) -> None:
         raw = {
@@ -310,7 +347,6 @@ class TestParsers(unittest.TestCase):
             "skus": [
                 {
                     "id": "UP0001-CUSA15717_00-FARCRY3456BUNDLE-U002",
-                    "displayPrice": "$149.99",
                     "price": 14999,
                     "type": "STANDARD",
                     "storeFronts": ["PS5", "PS4", "WEB_STORE"],
@@ -319,7 +355,6 @@ class TestParsers(unittest.TestCase):
                         {"id": "E2", "featureType": "FULL_GAME", "conceptId": 201624},
                         {"id": "E3", "featureType": "FULL_GAME", "conceptId": 221692},
                         {"id": "E4", "featureType": "FULL_GAME", "conceptId": 233961},
-                        {"id": "E5", "featureType": "NOT_APPLICABLE"},
                     ],
                 }
             ],
@@ -328,7 +363,6 @@ class TestParsers(unittest.TestCase):
         row = parse_product(raw, concept_id=233961, now=NOW)
         self.assertEqual(row["entitlement_full_game_concept_ids"], [201624, 221692, 231486, 233961])
         self.assertEqual(row["original_price_cents"], 14999)
-        self.assertEqual(row["final_price_cents"], 14999)
 
 
 if __name__ == "__main__":

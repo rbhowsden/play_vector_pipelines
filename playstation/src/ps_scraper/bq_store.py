@@ -43,29 +43,36 @@ PS_CONCEPTS_STAGING_SCHEMA = [
     bigquery.SchemaField("synced_at", "TIMESTAMP", mode="REQUIRED"),
 ]
 
-_CONCEPT_DETAIL_CORE_FIELDS = [
+_PS_GAMES_CORE_FIELDS = [
     bigquery.SchemaField("concept_id", "INT64", mode="REQUIRED"),
     bigquery.SchemaField("fetch_success", "BOOL", mode="REQUIRED"),
     bigquery.SchemaField("error_code", "INT64", mode="NULLABLE"),
-    bigquery.SchemaField("country", "STRING", mode="NULLABLE"),
-    bigquery.SchemaField("language", "STRING", mode="NULLABLE"),
     bigquery.SchemaField("name", "STRING", mode="NULLABLE"),
     bigquery.SchemaField("name_en", "STRING", mode="NULLABLE"),
-    bigquery.SchemaField("concept_type", "STRING", mode="NULLABLE"),
     bigquery.SchemaField("publisher_name", "STRING", mode="NULLABLE"),
     bigquery.SchemaField("short_description", "STRING", mode="NULLABLE"),
     bigquery.SchemaField("long_description", "STRING", mode="NULLABLE"),
+    bigquery.SchemaField("release_date", "TIMESTAMP", mode="NULLABLE"),
+    bigquery.SchemaField("is_coming_soon", "BOOL", mode="REQUIRED"),
+    bigquery.SchemaField("ps4", "BOOL", mode="REQUIRED"),
+    bigquery.SchemaField("ps5", "BOOL", mode="REQUIRED"),
+    bigquery.SchemaField("vr_supported", "BOOL", mode="REQUIRED"),
+    bigquery.SchemaField("psvr2_supported", "BOOL", mode="REQUIRED"),
+    bigquery.SchemaField("online_play", "BOOL", mode="REQUIRED"),
+    bigquery.SchemaField("remote_play", "BOOL", mode="REQUIRED"),
+    bigquery.SchemaField("ps5_pro_enhanced", "BOOL", mode="REQUIRED"),
+    bigquery.SchemaField("max_offline_players", "INT64", mode="NULLABLE"),
+    bigquery.SchemaField("max_online_players", "INT64", mode="NULLABLE"),
+    bigquery.SchemaField("download_size_bytes", "INT64", mode="NULLABLE"),
+    bigquery.SchemaField("spoken_languages_count", "INT64", mode="REQUIRED"),
+    bigquery.SchemaField("screen_languages_count", "INT64", mode="REQUIRED"),
+    bigquery.SchemaField("content_rating", "STRING", mode="NULLABLE"),
+    bigquery.SchemaField("content_descriptors", "STRING", mode="REPEATED"),
+    bigquery.SchemaField("interactive_elements", "STRING", mode="REPEATED"),
     bigquery.SchemaField("genres", "STRING", mode="REPEATED"),
     bigquery.SchemaField("sub_genres", "STRING", mode="REPEATED"),
     bigquery.SchemaField("synonyms", "STRING", mode="REPEATED"),
     bigquery.SchemaField("acronyms", "STRING", mode="REPEATED"),
-    bigquery.SchemaField("release_date", "TIMESTAMP", mode="NULLABLE"),
-    bigquery.SchemaField("release_date_display", "STRING", mode="NULLABLE"),
-    bigquery.SchemaField("minimum_age", "INT64", mode="NULLABLE"),
-    bigquery.SchemaField("is_recommendable_on_store", "BOOL", mode="NULLABLE"),
-    bigquery.SchemaField("is_searchable_on_store", "BOOL", mode="NULLABLE"),
-    bigquery.SchemaField("storefronts", "STRING", mode="REPEATED"),
-    bigquery.SchemaField("target_platforms", "STRING", mode="REPEATED"),
     bigquery.SchemaField("title_ids", "STRING", mode="REPEATED"),
     bigquery.SchemaField("default_product_id", "STRING", mode="NULLABLE"),
     bigquery.SchemaField("default_title_id", "STRING", mode="NULLABLE"),
@@ -73,43 +80,24 @@ _CONCEPT_DETAIL_CORE_FIELDS = [
     bigquery.SchemaField("addon_product_ids", "STRING", mode="REPEATED"),
     bigquery.SchemaField("game_product_count", "INT64", mode="REQUIRED"),
     bigquery.SchemaField("addon_product_count", "INT64", mode="REQUIRED"),
-    bigquery.SchemaField("default_sku_id", "STRING", mode="NULLABLE"),
-    bigquery.SchemaField("is_free", "BOOL", mode="REQUIRED"),
-    bigquery.SchemaField("original_price_cents", "INT64", mode="NULLABLE"),
-    bigquery.SchemaField("final_price_cents", "INT64", mode="NULLABLE"),
-    bigquery.SchemaField("discount_pct", "INT64", mode="NULLABLE"),
-    bigquery.SchemaField("formatted_base_price", "STRING", mode="NULLABLE"),
-    bigquery.SchemaField("plus_final_price_cents", "INT64", mode="NULLABLE"),
-    bigquery.SchemaField("plus_discount_pct", "INT64", mode="NULLABLE"),
-    bigquery.SchemaField("promo_id", "INT64", mode="NULLABLE"),
-    bigquery.SchemaField("promo_campaign_id", "STRING", mode="NULLABLE"),
-    bigquery.SchemaField("promo_start_at", "TIMESTAMP", mode="NULLABLE"),
-    bigquery.SchemaField("promo_end_at", "TIMESTAMP", mode="NULLABLE"),
     bigquery.SchemaField("first_price_cents", "INT64", mode="NULLABLE"),
     bigquery.SchemaField("first_price_at", "TIMESTAMP", mode="NULLABLE"),
-    bigquery.SchemaField("lowest_recent_price_cents", "INT64", mode="NULLABLE"),
-    bigquery.SchemaField("subscription_brands", "STRING", mode="REPEATED"),
-    bigquery.SchemaField("subscription_collection_ids", "STRING", mode="REPEATED"),
-    bigquery.SchemaField("is_best_selling", "BOOL", mode="NULLABLE"),
-    bigquery.SchemaField("is_trending", "BOOL", mode="NULLABLE"),
-    bigquery.SchemaField("download_size_bytes", "INT64", mode="NULLABLE"),
-    bigquery.SchemaField("spoken_languages_count", "INT64", mode="REQUIRED"),
-    bigquery.SchemaField("screen_languages_count", "INT64", mode="REQUIRED"),
-    bigquery.SchemaField("star_rating_score", "FLOAT64", mode="NULLABLE"),
-    bigquery.SchemaField("star_rating_total", "INT64", mode="NULLABLE"),
-    bigquery.SchemaField("star_5_count", "INT64", mode="NULLABLE"),
-    bigquery.SchemaField("star_4_count", "INT64", mode="NULLABLE"),
-    bigquery.SchemaField("star_3_count", "INT64", mode="NULLABLE"),
-    bigquery.SchemaField("star_2_count", "INT64", mode="NULLABLE"),
-    bigquery.SchemaField("star_1_count", "INT64", mode="NULLABLE"),
-    bigquery.SchemaField("content_rating_authority", "STRING", mode="NULLABLE"),
-    bigquery.SchemaField("content_rating", "STRING", mode="NULLABLE"),
-    bigquery.SchemaField("content_descriptors", "STRING", mode="REPEATED"),
-    bigquery.SchemaField("interactive_elements", "STRING", mode="REPEATED"),
-    bigquery.SchemaField("max_offline_players", "INT64", mode="NULLABLE"),
-    bigquery.SchemaField("max_online_players", "INT64", mode="NULLABLE"),
-    bigquery.SchemaField("compatibility_notices_json", "STRING", mode="REQUIRED"),
-    bigquery.SchemaField("accessibility_notices_json", "STRING", mode="REQUIRED"),
+    bigquery.SchemaField("raw_json", "STRING", mode="REQUIRED"),
+]
+
+PS_GAMES_SCHEMA = [
+    *_PS_GAMES_CORE_FIELDS,
+    bigquery.SchemaField("first_enriched_at", "TIMESTAMP", mode="REQUIRED"),
+    bigquery.SchemaField("updated_at", "TIMESTAMP", mode="REQUIRED"),
+]
+
+PS_GAMES_STAGING_SCHEMA = [
+    *_PS_GAMES_CORE_FIELDS,
+    bigquery.SchemaField("enriched_at", "TIMESTAMP", mode="REQUIRED"),
+]
+
+PS_MEDIA_SCHEMA = [
+    bigquery.SchemaField("concept_id", "INT64", mode="REQUIRED"),
     bigquery.SchemaField("master_image_url", "STRING", mode="NULLABLE"),
     bigquery.SchemaField("cover_image_url", "STRING", mode="NULLABLE"),
     bigquery.SchemaField("background_image_url", "STRING", mode="NULLABLE"),
@@ -117,43 +105,71 @@ _CONCEPT_DETAIL_CORE_FIELDS = [
     bigquery.SchemaField("screenshot_urls", "STRING", mode="REPEATED"),
     bigquery.SchemaField("trailer_urls", "STRING", mode="REPEATED"),
     bigquery.SchemaField("trailer_hls_urls", "STRING", mode="REPEATED"),
-    bigquery.SchemaField("revision_all", "INT64", mode="NULLABLE"),
-    bigquery.SchemaField("content_hash", "STRING", mode="REQUIRED"),
-    bigquery.SchemaField("raw_json", "STRING", mode="REQUIRED"),
-]
-
-PS_CONCEPT_DETAILS_SCHEMA = [
-    *_CONCEPT_DETAIL_CORE_FIELDS,
-    bigquery.SchemaField("first_enriched_at", "TIMESTAMP", mode="REQUIRED"),
     bigquery.SchemaField("updated_at", "TIMESTAMP", mode="REQUIRED"),
 ]
 
-PS_CONCEPT_DETAILS_STAGING_SCHEMA = [
-    *_CONCEPT_DETAIL_CORE_FIELDS,
-    bigquery.SchemaField("enriched_at", "TIMESTAMP", mode="REQUIRED"),
-]
-
-PS_CONCEPT_DETAILS_HISTORY_SCHEMA = [
+_PS_PRICING_FIELDS = [
     bigquery.SchemaField("concept_id", "INT64", mode="REQUIRED"),
-    bigquery.SchemaField("snapshot_at", "TIMESTAMP", mode="REQUIRED"),
-    bigquery.SchemaField("content_hash", "STRING", mode="REQUIRED"),
-    bigquery.SchemaField("fetch_success", "BOOL", mode="REQUIRED"),
-    bigquery.SchemaField("error_code", "INT64", mode="NULLABLE"),
-    bigquery.SchemaField("name", "STRING", mode="NULLABLE"),
-    bigquery.SchemaField("default_product_id", "STRING", mode="NULLABLE"),
+    bigquery.SchemaField("default_sku_id", "STRING", mode="NULLABLE"),
     bigquery.SchemaField("is_free", "BOOL", mode="REQUIRED"),
     bigquery.SchemaField("original_price_cents", "INT64", mode="NULLABLE"),
     bigquery.SchemaField("final_price_cents", "INT64", mode="NULLABLE"),
     bigquery.SchemaField("discount_pct", "INT64", mode="NULLABLE"),
     bigquery.SchemaField("plus_final_price_cents", "INT64", mode="NULLABLE"),
     bigquery.SchemaField("plus_discount_pct", "INT64", mode="NULLABLE"),
+    bigquery.SchemaField("promo_id", "INT64", mode="NULLABLE"),
     bigquery.SchemaField("promo_start_at", "TIMESTAMP", mode="NULLABLE"),
     bigquery.SchemaField("promo_end_at", "TIMESTAMP", mode="NULLABLE"),
-    bigquery.SchemaField("subscription_brands", "STRING", mode="REPEATED"),
-    bigquery.SchemaField("subscription_collection_ids", "STRING", mode="REPEATED"),
     bigquery.SchemaField("is_best_selling", "BOOL", mode="NULLABLE"),
     bigquery.SchemaField("is_trending", "BOOL", mode="NULLABLE"),
-    bigquery.SchemaField("release_date", "TIMESTAMP", mode="NULLABLE"),
+    bigquery.SchemaField("pricing_hash", "STRING", mode="REQUIRED"),
+]
+
+PS_PRICING_SCHEMA = [
+    *_PS_PRICING_FIELDS,
+    bigquery.SchemaField("updated_at", "TIMESTAMP", mode="REQUIRED"),
+]
+
+PS_PRICING_HISTORY_SCHEMA = [
+    bigquery.SchemaField("concept_id", "INT64", mode="REQUIRED"),
+    bigquery.SchemaField("snapshot_at", "TIMESTAMP", mode="REQUIRED"),
+    bigquery.SchemaField("pricing_hash", "STRING", mode="REQUIRED"),
+    bigquery.SchemaField("default_sku_id", "STRING", mode="NULLABLE"),
+    bigquery.SchemaField("is_free", "BOOL", mode="REQUIRED"),
+    bigquery.SchemaField("original_price_cents", "INT64", mode="NULLABLE"),
+    bigquery.SchemaField("final_price_cents", "INT64", mode="NULLABLE"),
+    bigquery.SchemaField("discount_pct", "INT64", mode="NULLABLE"),
+    bigquery.SchemaField("plus_final_price_cents", "INT64", mode="NULLABLE"),
+    bigquery.SchemaField("plus_discount_pct", "INT64", mode="NULLABLE"),
+    bigquery.SchemaField("promo_id", "INT64", mode="NULLABLE"),
+    bigquery.SchemaField("promo_start_at", "TIMESTAMP", mode="NULLABLE"),
+    bigquery.SchemaField("promo_end_at", "TIMESTAMP", mode="NULLABLE"),
+    bigquery.SchemaField("is_best_selling", "BOOL", mode="NULLABLE"),
+    bigquery.SchemaField("is_trending", "BOOL", mode="NULLABLE"),
+]
+
+_PS_SUBSCRIPTIONS_FIELDS = [
+    bigquery.SchemaField("concept_id", "INT64", mode="REQUIRED"),
+    bigquery.SchemaField("subscription_brands", "STRING", mode="REPEATED"),
+    bigquery.SchemaField("subscription_collection_ids", "STRING", mode="REPEATED"),
+    bigquery.SchemaField("subscriptions_hash", "STRING", mode="REQUIRED"),
+]
+
+PS_SUBSCRIPTIONS_SCHEMA = [
+    *_PS_SUBSCRIPTIONS_FIELDS,
+    bigquery.SchemaField("updated_at", "TIMESTAMP", mode="REQUIRED"),
+]
+
+PS_SUBSCRIPTIONS_HISTORY_SCHEMA = [
+    bigquery.SchemaField("concept_id", "INT64", mode="REQUIRED"),
+    bigquery.SchemaField("snapshot_at", "TIMESTAMP", mode="REQUIRED"),
+    bigquery.SchemaField("subscriptions_hash", "STRING", mode="REQUIRED"),
+    bigquery.SchemaField("subscription_brands", "STRING", mode="REPEATED"),
+    bigquery.SchemaField("subscription_collection_ids", "STRING", mode="REPEATED"),
+]
+
+_PS_RATINGS_FIELDS = [
+    bigquery.SchemaField("concept_id", "INT64", mode="REQUIRED"),
     bigquery.SchemaField("star_rating_score", "FLOAT64", mode="NULLABLE"),
     bigquery.SchemaField("star_rating_total", "INT64", mode="NULLABLE"),
     bigquery.SchemaField("star_5_count", "INT64", mode="NULLABLE"),
@@ -161,9 +177,25 @@ PS_CONCEPT_DETAILS_HISTORY_SCHEMA = [
     bigquery.SchemaField("star_3_count", "INT64", mode="NULLABLE"),
     bigquery.SchemaField("star_2_count", "INT64", mode="NULLABLE"),
     bigquery.SchemaField("star_1_count", "INT64", mode="NULLABLE"),
-    bigquery.SchemaField("game_product_count", "INT64", mode="REQUIRED"),
-    bigquery.SchemaField("addon_product_count", "INT64", mode="REQUIRED"),
-    bigquery.SchemaField("short_description", "STRING", mode="NULLABLE"),
+    bigquery.SchemaField("ratings_hash", "STRING", mode="REQUIRED"),
+]
+
+PS_RATINGS_SCHEMA = [
+    *_PS_RATINGS_FIELDS,
+    bigquery.SchemaField("updated_at", "TIMESTAMP", mode="REQUIRED"),
+]
+
+PS_RATINGS_HISTORY_SCHEMA = [
+    bigquery.SchemaField("concept_id", "INT64", mode="REQUIRED"),
+    bigquery.SchemaField("snapshot_at", "TIMESTAMP", mode="REQUIRED"),
+    bigquery.SchemaField("ratings_hash", "STRING", mode="REQUIRED"),
+    bigquery.SchemaField("star_rating_score", "FLOAT64", mode="NULLABLE"),
+    bigquery.SchemaField("star_rating_total", "INT64", mode="NULLABLE"),
+    bigquery.SchemaField("star_5_count", "INT64", mode="NULLABLE"),
+    bigquery.SchemaField("star_4_count", "INT64", mode="NULLABLE"),
+    bigquery.SchemaField("star_3_count", "INT64", mode="NULLABLE"),
+    bigquery.SchemaField("star_2_count", "INT64", mode="NULLABLE"),
+    bigquery.SchemaField("star_1_count", "INT64", mode="NULLABLE"),
 ]
 
 _PRODUCT_CORE_FIELDS = [
@@ -186,16 +218,13 @@ _PRODUCT_CORE_FIELDS = [
     bigquery.SchemaField("original_price_cents", "INT64", mode="NULLABLE"),
     bigquery.SchemaField("final_price_cents", "INT64", mode="NULLABLE"),
     bigquery.SchemaField("discount_pct", "INT64", mode="NULLABLE"),
-    bigquery.SchemaField("formatted_base_price", "STRING", mode="NULLABLE"),
     bigquery.SchemaField("plus_final_price_cents", "INT64", mode="NULLABLE"),
     bigquery.SchemaField("plus_discount_pct", "INT64", mode="NULLABLE"),
     bigquery.SchemaField("promo_id", "INT64", mode="NULLABLE"),
-    bigquery.SchemaField("promo_campaign_id", "STRING", mode="NULLABLE"),
     bigquery.SchemaField("promo_start_at", "TIMESTAMP", mode="NULLABLE"),
     bigquery.SchemaField("promo_end_at", "TIMESTAMP", mode="NULLABLE"),
     bigquery.SchemaField("first_price_cents", "INT64", mode="NULLABLE"),
     bigquery.SchemaField("first_price_at", "TIMESTAMP", mode="NULLABLE"),
-    bigquery.SchemaField("lowest_recent_price_cents", "INT64", mode="NULLABLE"),
     bigquery.SchemaField("subscription_brands", "STRING", mode="REPEATED"),
     bigquery.SchemaField("subscription_collection_ids", "STRING", mode="REPEATED"),
     bigquery.SchemaField("entitlement_full_game_concept_ids", "INT64", mode="REPEATED"),
@@ -255,26 +284,31 @@ class BigQueryStore:
         dataset.location = "US"
         self.client.create_dataset(dataset, exists_ok=True)
 
+        day_snapshot = bigquery.TimePartitioning(
+            type_=bigquery.TimePartitioningType.DAY,
+            field="snapshot_at",
+        )
+
         specs = [
             ("pipeline_runs", PIPELINE_RUNS_SCHEMA, None, None),
             ("ps_concepts", PS_CONCEPTS_SCHEMA, None, ["concept_id"]),
             ("ps_concepts_staging", PS_CONCEPTS_STAGING_SCHEMA, None, None),
-            ("ps_concept_details", PS_CONCEPT_DETAILS_SCHEMA, None, ["concept_id"]),
-            ("ps_concept_details_staging", PS_CONCEPT_DETAILS_STAGING_SCHEMA, None, None),
-            (
-                "ps_concept_details_history",
-                PS_CONCEPT_DETAILS_HISTORY_SCHEMA,
-                bigquery.TimePartitioning(type_=bigquery.TimePartitioningType.DAY, field="snapshot_at"),
-                ["concept_id"],
-            ),
+            ("ps_games", PS_GAMES_SCHEMA, None, ["concept_id"]),
+            ("ps_games_staging", PS_GAMES_STAGING_SCHEMA, None, None),
+            ("ps_media", PS_MEDIA_SCHEMA, None, ["concept_id"]),
+            ("ps_media_staging", PS_MEDIA_SCHEMA, None, None),
+            ("ps_pricing", PS_PRICING_SCHEMA, None, ["concept_id"]),
+            ("ps_pricing_staging", PS_PRICING_SCHEMA, None, None),
+            ("ps_pricing_history", PS_PRICING_HISTORY_SCHEMA, day_snapshot, ["concept_id"]),
+            ("ps_subscriptions", PS_SUBSCRIPTIONS_SCHEMA, None, ["concept_id"]),
+            ("ps_subscriptions_staging", PS_SUBSCRIPTIONS_SCHEMA, None, None),
+            ("ps_subscriptions_history", PS_SUBSCRIPTIONS_HISTORY_SCHEMA, day_snapshot, ["concept_id"]),
+            ("ps_ratings", PS_RATINGS_SCHEMA, None, ["concept_id"]),
+            ("ps_ratings_staging", PS_RATINGS_SCHEMA, None, None),
+            ("ps_ratings_history", PS_RATINGS_HISTORY_SCHEMA, day_snapshot, ["concept_id"]),
             ("ps_products", PS_PRODUCTS_SCHEMA, None, ["concept_id", "product_id"]),
             ("ps_products_staging", PS_PRODUCTS_STAGING_SCHEMA, None, None),
-            (
-                "ps_products_history",
-                PS_PRODUCTS_HISTORY_SCHEMA,
-                bigquery.TimePartitioning(type_=bigquery.TimePartitioningType.DAY, field="snapshot_at"),
-                ["concept_id", "product_id"],
-            ),
+            ("ps_products_history", PS_PRODUCTS_HISTORY_SCHEMA, day_snapshot, ["concept_id", "product_id"]),
         ]
 
         for name, schema, partitioning, clustering in specs:
@@ -293,7 +327,7 @@ class BigQueryStore:
             name,
             default_product_id,
             updated_at
-        FROM `{self.table_id("ps_concept_details")}`,
+        FROM `{self.table_id("ps_games")}`,
         UNNEST(title_ids) AS title_id
         WHERE fetch_success = TRUE
         """
@@ -417,57 +451,56 @@ class BigQueryStore:
         """
         return [int(row["concept_id"]) for row in self.client.query(sql).result()]
 
-    def merge_concept_details(self, rows: list[dict[str, Any]]) -> tuple[int, int]:
-        if not rows:
-            return 0, 0
-        deduped = list({int(row["concept_id"]): row for row in rows}.values())
-        self._load_staging("ps_concept_details_staging", deduped, PS_CONCEPT_DETAILS_STAGING_SCHEMA)
+    def merge_concept_slices(
+        self,
+        slices: list[dict[str, dict[str, Any]]],
+    ) -> dict[str, int]:
+        if not slices:
+            return {
+                "games_inserted": 0,
+                "pricing_changes": 0,
+                "subscriptions_changes": 0,
+                "ratings_changes": 0,
+            }
 
-        counts_row = next(
+        games_deduped = list({int(s["game"]["concept_id"]): s["game"] for s in slices}.values())
+        media_deduped = list({int(s["media"]["concept_id"]): s["media"] for s in slices}.values())
+        pricing_deduped = list({int(s["pricing"]["concept_id"]): s["pricing"] for s in slices}.values())
+        subs_deduped = list({int(s["subscriptions"]["concept_id"]): s["subscriptions"] for s in slices}.values())
+        ratings_deduped = list({int(s["ratings"]["concept_id"]): s["ratings"] for s in slices}.values())
+
+        self._load_staging("ps_games_staging", games_deduped, PS_GAMES_STAGING_SCHEMA)
+        self._load_staging("ps_media_staging", media_deduped, PS_MEDIA_SCHEMA)
+        self._load_staging("ps_pricing_staging", pricing_deduped, PS_PRICING_SCHEMA)
+        self._load_staging("ps_subscriptions_staging", subs_deduped, PS_SUBSCRIPTIONS_SCHEMA)
+        self._load_staging("ps_ratings_staging", ratings_deduped, PS_RATINGS_SCHEMA)
+
+        counts = next(
             iter(
                 self.client.query(
                     f"""
                     SELECT
-                        COUNTIF(T.concept_id IS NULL) AS inserted_count,
-                        COUNTIF(T.concept_id IS NOT NULL AND T.content_hash != S.content_hash) AS updated_count
-                    FROM `{self.table_id("ps_concept_details_staging")}` S
-                    LEFT JOIN `{self.table_id("ps_concept_details")}` T
-                      ON T.concept_id = S.concept_id
+                        (SELECT COUNTIF(T.concept_id IS NULL)
+                         FROM `{self.table_id("ps_games_staging")}` S
+                         LEFT JOIN `{self.table_id("ps_games")}` T USING (concept_id)) AS games_inserted,
+                        (SELECT COUNTIF(T.concept_id IS NULL OR T.pricing_hash != S.pricing_hash)
+                         FROM `{self.table_id("ps_pricing_staging")}` S
+                         LEFT JOIN `{self.table_id("ps_pricing")}` T USING (concept_id)) AS pricing_changes,
+                        (SELECT COUNTIF(
+                            (T.concept_id IS NULL AND ARRAY_LENGTH(S.subscription_brands) > 0)
+                            OR (T.concept_id IS NOT NULL AND T.subscriptions_hash != S.subscriptions_hash)
+                         )
+                         FROM `{self.table_id("ps_subscriptions_staging")}` S
+                         LEFT JOIN `{self.table_id("ps_subscriptions")}` T USING (concept_id)) AS subscriptions_changes,
+                        (SELECT COUNTIF(T.concept_id IS NULL OR T.ratings_hash != S.ratings_hash)
+                         FROM `{self.table_id("ps_ratings_staging")}` S
+                         LEFT JOIN `{self.table_id("ps_ratings")}` T USING (concept_id)) AS ratings_changes
                     """
                 ).result()
             )
         )
-        inserted = int(counts_row["inserted_count"])
-        updated = int(counts_row["updated_count"])
 
-        self.client.query(
-            f"""
-            INSERT INTO `{self.table_id("ps_concept_details_history")}` (
-                concept_id, snapshot_at, content_hash, fetch_success, error_code,
-                name, default_product_id, is_free, original_price_cents, final_price_cents,
-                discount_pct, plus_final_price_cents, plus_discount_pct, promo_start_at,
-                promo_end_at, subscription_brands, subscription_collection_ids,
-                is_best_selling, is_trending, release_date, star_rating_score,
-                star_rating_total, star_5_count, star_4_count, star_3_count,
-                star_2_count, star_1_count, game_product_count, addon_product_count,
-                short_description
-            )
-            SELECT
-                S.concept_id, S.enriched_at, S.content_hash, S.fetch_success, S.error_code,
-                S.name, S.default_product_id, S.is_free, S.original_price_cents, S.final_price_cents,
-                S.discount_pct, S.plus_final_price_cents, S.plus_discount_pct, S.promo_start_at,
-                S.promo_end_at, S.subscription_brands, S.subscription_collection_ids,
-                S.is_best_selling, S.is_trending, S.release_date, S.star_rating_score,
-                S.star_rating_total, S.star_5_count, S.star_4_count, S.star_3_count,
-                S.star_2_count, S.star_1_count, S.game_product_count, S.addon_product_count,
-                S.short_description
-            FROM `{self.table_id("ps_concept_details_staging")}` S
-            LEFT JOIN `{self.table_id("ps_concept_details")}` T
-              ON T.concept_id = S.concept_id
-            WHERE T.concept_id IS NULL OR T.content_hash != S.content_hash
-            """
-        ).result()
-
+        # 1. Update ps_concepts sync flags before overwriting ps_games
         self.client.query(
             f"""
             MERGE `{self.table_id("ps_concepts")}` T
@@ -478,12 +511,12 @@ class BigQueryStore:
                     S.fetch_success,
                     S.game_product_count,
                     (
-                        D.concept_id IS NULL
-                        OR TO_JSON_STRING(S.game_product_ids) != TO_JSON_STRING(D.game_product_ids)
+                        G.concept_id IS NULL
+                        OR TO_JSON_STRING(S.game_product_ids) != TO_JSON_STRING(G.game_product_ids)
                     ) AS game_products_changed
-                FROM `{self.table_id("ps_concept_details_staging")}` S
-                LEFT JOIN `{self.table_id("ps_concept_details")}` D
-                  ON D.concept_id = S.concept_id
+                FROM `{self.table_id("ps_games_staging")}` S
+                LEFT JOIN `{self.table_id("ps_games")}` G
+                  ON G.concept_id = S.concept_id
             ) SRC
             ON T.concept_id = SRC.concept_id
             WHEN MATCHED THEN UPDATE SET
@@ -498,27 +531,157 @@ class BigQueryStore:
             """
         ).result()
 
-        core_cols = [f.name for f in _CONCEPT_DETAIL_CORE_FIELDS]
-        update_cols = [c for c in core_cols if c != "concept_id"]
-        update_set = ",\n                ".join(
-            [f"{c} = S.{c}" for c in update_cols] + ["updated_at = S.enriched_at"]
+        # 2. Merge ps_games (static/slow-changing core metadata)
+        game_core_cols = [f.name for f in _PS_GAMES_CORE_FIELDS]
+        game_update_set = ",\n                ".join(
+            [f"{c} = S.{c}" for c in game_core_cols if c != "concept_id"]
+            + ["updated_at = S.enriched_at"]
         )
-        insert_cols = ", ".join(core_cols + ["first_enriched_at", "updated_at"])
-        insert_vals = ", ".join([f"S.{c}" for c in core_cols] + ["S.enriched_at", "S.enriched_at"])
-
+        game_insert_cols = ", ".join(game_core_cols + ["first_enriched_at", "updated_at"])
+        game_insert_vals = ", ".join(
+            [f"S.{c}" for c in game_core_cols] + ["S.enriched_at", "S.enriched_at"]
+        )
         self.client.query(
             f"""
-            MERGE `{self.table_id("ps_concept_details")}` T
-            USING `{self.table_id("ps_concept_details_staging")}` S
+            MERGE `{self.table_id("ps_games")}` T
+            USING `{self.table_id("ps_games_staging")}` S
             ON T.concept_id = S.concept_id
             WHEN MATCHED THEN UPDATE SET
-                {update_set}
-            WHEN NOT MATCHED THEN INSERT ({insert_cols})
-            VALUES ({insert_vals})
+                {game_update_set}
+            WHEN NOT MATCHED THEN INSERT ({game_insert_cols})
+            VALUES ({game_insert_vals})
             """
         ).result()
 
-        return inserted, updated
+        # 3. Merge ps_media (static visual URLs)
+        media_cols = [f.name for f in PS_MEDIA_SCHEMA]
+        media_update_set = ",\n                ".join(
+            f"{c} = S.{c}" for c in media_cols if c != "concept_id"
+        )
+        self.client.query(
+            f"""
+            MERGE `{self.table_id("ps_media")}` T
+            USING `{self.table_id("ps_media_staging")}` S
+            ON T.concept_id = S.concept_id
+            WHEN MATCHED THEN UPDATE SET
+                {media_update_set}
+            WHEN NOT MATCHED THEN INSERT ({", ".join(media_cols)})
+            VALUES ({", ".join(f"S.{c}" for c in media_cols)})
+            """
+        ).result()
+
+        # 4. Append changed rows to ps_pricing_history, then merge ps_pricing
+        self.client.query(
+            f"""
+            INSERT INTO `{self.table_id("ps_pricing_history")}` (
+                concept_id, snapshot_at, pricing_hash, default_sku_id, is_free,
+                original_price_cents, final_price_cents, discount_pct,
+                plus_final_price_cents, plus_discount_pct, promo_id,
+                promo_start_at, promo_end_at, is_best_selling, is_trending
+            )
+            SELECT
+                S.concept_id, S.updated_at, S.pricing_hash, S.default_sku_id, S.is_free,
+                S.original_price_cents, S.final_price_cents, S.discount_pct,
+                S.plus_final_price_cents, S.plus_discount_pct, S.promo_id,
+                S.promo_start_at, S.promo_end_at, S.is_best_selling, S.is_trending
+            FROM `{self.table_id("ps_pricing_staging")}` S
+            LEFT JOIN `{self.table_id("ps_pricing")}` T
+              ON T.concept_id = S.concept_id
+            WHERE T.concept_id IS NULL OR T.pricing_hash != S.pricing_hash
+            """
+        ).result()
+
+        pricing_cols = [f.name for f in PS_PRICING_SCHEMA]
+        pricing_update_set = ",\n                ".join(
+            f"{c} = S.{c}" for c in pricing_cols if c != "concept_id"
+        )
+        self.client.query(
+            f"""
+            MERGE `{self.table_id("ps_pricing")}` T
+            USING `{self.table_id("ps_pricing_staging")}` S
+            ON T.concept_id = S.concept_id
+            WHEN MATCHED THEN UPDATE SET
+                {pricing_update_set}
+            WHEN NOT MATCHED THEN INSERT ({", ".join(pricing_cols)})
+            VALUES ({", ".join(f"S.{c}" for c in pricing_cols)})
+            """
+        ).result()
+
+        # 5. Append changed rows to ps_subscriptions_history, then merge ps_subscriptions
+        self.client.query(
+            f"""
+            INSERT INTO `{self.table_id("ps_subscriptions_history")}` (
+                concept_id, snapshot_at, subscriptions_hash,
+                subscription_brands, subscription_collection_ids
+            )
+            SELECT
+                S.concept_id, S.updated_at, S.subscriptions_hash,
+                S.subscription_brands, S.subscription_collection_ids
+            FROM `{self.table_id("ps_subscriptions_staging")}` S
+            LEFT JOIN `{self.table_id("ps_subscriptions")}` T
+              ON T.concept_id = S.concept_id
+            WHERE (T.concept_id IS NULL AND ARRAY_LENGTH(S.subscription_brands) > 0)
+               OR (T.concept_id IS NOT NULL AND T.subscriptions_hash != S.subscriptions_hash)
+            """
+        ).result()
+
+        subs_cols = [f.name for f in PS_SUBSCRIPTIONS_SCHEMA]
+        subs_update_set = ",\n                ".join(
+            f"{c} = S.{c}" for c in subs_cols if c != "concept_id"
+        )
+        self.client.query(
+            f"""
+            MERGE `{self.table_id("ps_subscriptions")}` T
+            USING `{self.table_id("ps_subscriptions_staging")}` S
+            ON T.concept_id = S.concept_id
+            WHEN MATCHED THEN UPDATE SET
+                {subs_update_set}
+            WHEN NOT MATCHED THEN INSERT ({", ".join(subs_cols)})
+            VALUES ({", ".join(f"S.{c}" for c in subs_cols)})
+            """
+        ).result()
+
+        # 6. Append changed rows to ps_ratings_history, then merge ps_ratings
+        self.client.query(
+            f"""
+            INSERT INTO `{self.table_id("ps_ratings_history")}` (
+                concept_id, snapshot_at, ratings_hash, star_rating_score,
+                star_rating_total, star_5_count, star_4_count, star_3_count,
+                star_2_count, star_1_count
+            )
+            SELECT
+                S.concept_id, S.updated_at, S.ratings_hash, S.star_rating_score,
+                S.star_rating_total, S.star_5_count, S.star_4_count, S.star_3_count,
+                S.star_2_count, S.star_1_count
+            FROM `{self.table_id("ps_ratings_staging")}` S
+            LEFT JOIN `{self.table_id("ps_ratings")}` T
+              ON T.concept_id = S.concept_id
+            WHERE T.concept_id IS NULL OR T.ratings_hash != S.ratings_hash
+            """
+        ).result()
+
+        ratings_cols = [f.name for f in PS_RATINGS_SCHEMA]
+        ratings_update_set = ",\n                ".join(
+            f"{c} = S.{c}" for c in ratings_cols if c != "concept_id"
+        )
+        self.client.query(
+            f"""
+            MERGE `{self.table_id("ps_ratings")}` T
+            USING `{self.table_id("ps_ratings_staging")}` S
+            ON T.concept_id = S.concept_id
+            WHEN MATCHED THEN UPDATE SET
+                {ratings_update_set}
+            WHEN NOT MATCHED THEN INSERT ({", ".join(ratings_cols)})
+            VALUES ({", ".join(f"S.{c}" for c in ratings_cols)})
+            """
+        ).result()
+
+        return {
+            "games_inserted": int(counts["games_inserted"]),
+            "pricing_changes": int(counts["pricing_changes"]),
+            "subscriptions_changes": int(counts["subscriptions_changes"]),
+            "ratings_changes": int(counts["ratings_changes"]),
+        }
 
     def get_concept_ids_for_products(
         self,
@@ -539,13 +702,13 @@ class BigQueryStore:
             sql = f"""
             SELECT C.concept_id
             FROM `{self.table_id("ps_concepts")}` C
-            LEFT JOIN `{self.table_id("ps_concept_details")}` D
-              ON D.concept_id = C.concept_id
+            LEFT JOIN `{self.table_id("ps_games")}` G
+              ON G.concept_id = C.concept_id
             WHERE C.needs_products_refresh = TRUE
                OR (
                     C.products_synced_at IS NULL
-                    AND D.fetch_success = TRUE
-                    AND (D.game_product_count > 1 OR D.addon_product_count > 0)
+                    AND G.fetch_success = TRUE
+                    AND (G.game_product_count > 1 OR G.addon_product_count > 0)
                )
             ORDER BY C.concept_id ASC
             {limit_clause}
