@@ -319,22 +319,22 @@ def states_to_arrow_table(states: Sequence[AppReviewSyncState], updated_at: date
 
 
 def build_seed_state_sql(state_table_id: str, details_table_id: str) -> str:
-    """Sync reviewed apps from `steam_app_details` into `review_sync_state` with velocity tiers."""
+    """Sync reviewed and released apps from `steam_app_details` into `review_sync_state` with velocity tiers."""
     return f"""
     MERGE `{state_table_id}` AS T
     USING (
         SELECT
             appid,
-            review_count AS catalog_review_count,
+            IFNULL(review_count, 0) AS catalog_review_count,
             CASE
-                WHEN review_count >= 10000
+                WHEN IFNULL(review_count, 0) >= 10000
                      OR (release_date IS NOT NULL AND release_date >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 90 DAY))
                 THEN 'HOT'
-                WHEN review_count >= 1000 THEN 'WARM'
+                WHEN IFNULL(review_count, 0) >= 1000 THEN 'WARM'
                 ELSE 'COLD'
             END AS tier
         FROM `{details_table_id}`
-        WHERE review_count > 0
+        WHERE IFNULL(review_count, 0) > 0 OR is_coming_soon = FALSE
     ) AS S
     ON T.appid = S.appid
     WHEN MATCHED AND (
@@ -344,6 +344,13 @@ def build_seed_state_sql(state_table_id: str, details_table_id: str) -> str:
         UPDATE SET
             catalog_review_count = S.catalog_review_count,
             tier = S.tier,
+            backfill_complete = CASE
+                WHEN T.catalog_review_count = 0
+                     AND S.catalog_review_count > 0
+                     AND T.high_watermark_updated_unix IS NULL
+                THEN FALSE
+                ELSE T.backfill_complete
+            END,
             updated_at = CURRENT_TIMESTAMP()
     WHEN NOT MATCHED THEN
         INSERT (

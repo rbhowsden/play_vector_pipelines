@@ -202,6 +202,8 @@ class TestReviewsClientAndSchemas(unittest.TestCase):
         self.assertIn("WHERE T.recommendationid IS NULL", metrics_sql)
         seed_sql = build_seed_state_sql("p.d.state", "p.d.details")
         self.assertIn("THEN 'HOT'", seed_sql)
+        self.assertIn("is_coming_soon = FALSE", seed_sql)
+        self.assertIn("T.high_watermark_updated_unix IS NULL", seed_sql)
 
     def test_ensure_tables_rejects_partition_expiration(self) -> None:
         mock_bq = MagicMock()
