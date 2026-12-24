@@ -1,0 +1,19 @@
+# Never ship secrets or local state into container images
+.env
+*.json
+*.key
+
+# Local dev / tests / artifacts
+.git/
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+tests/
+samples/
+deploy/
+README.md
+*.parquet
+*.db
+*.sqlite
+*.log
