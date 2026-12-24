@@ -269,18 +269,37 @@ def run_reviews_sync(
                 inc_candidates = bq_reviews.get_due_incremental_apps(limit=app_limit)
 
             logger.info("Track A (incremental): %d due app(s)", len(inc_candidates))
-            inc_buffer: list[ReviewRecord] = []
+            inc_new_buffer: list[ReviewRecord] = []
+            inc_edits_buffer: list[ReviewRecord] = []
             inc_dirty_states: list[AppReviewSyncState] = []
             inc_aborted = False
+
+            def _flush_inc() -> None:
+                if dry_run or (not inc_new_buffer and not inc_edits_buffer and not inc_dirty_states):
+                    return
+                assert bq_reviews is not None
+                _accumulate(
+                    bq_reviews.flush_incremental_chunk(
+                        inc_new_buffer,
+                        inc_edits_buffer,
+                        inc_dirty_states,
+                        scraped_at=_utc_now(now_fn),
+                        skip_metrics=skip_metrics,
+                    )
+                )
+                inc_new_buffer.clear()
+                inc_edits_buffer.clear()
+                inc_dirty_states.clear()
 
             try:
                 for state in inc_candidates:
                     if budget.exhausted():
                         break
                     assert state.high_watermark_updated_unix is not None
-                    cutoff = max(0, state.high_watermark_updated_unix - settings.reviews_overlap_seconds)
+                    old_watermark = state.high_watermark_updated_unix
+                    cutoff = max(0, old_watermark - settings.reviews_overlap_seconds)
                     cursor = "*"
-                    newest_ts = state.high_watermark_updated_unix
+                    newest_ts = old_watermark
                     pages_this_app = 0
                     reached_cutoff = False
                     app_reviews: list[ReviewRecord] = []
@@ -305,53 +324,54 @@ def run_reviews_sync(
                         app_reviews.extend(kept)
                         reviews_fetched += len(kept)
 
+                        progress.maybe_log(
+                            calls=budget.calls_made,
+                            apps_touched=apps_touched,
+                            apps_completed=apps_completed_backfill,
+                            reviews_fetched=reviews_fetched,
+                            reviews_inserted=reviews_inserted,
+                        )
+
                         oldest_on_page = min(r.timestamp_updated_unix for r in page.reviews)
                         if oldest_on_page < cutoff or page.next_cursor is None:
                             reached_cutoff = True
                             break
                         cursor = page.next_cursor
 
-                    apps_touched += 1
-                    inc_buffer.extend(app_reviews)
                     if reached_cutoff:
+                        apps_touched += 1
+                        for rec in app_reviews:
+                            if rec.timestamp_created_unix > old_watermark and rec.timestamp_updated_unix > old_watermark:
+                                inc_new_buffer.append(rec)
+                            else:
+                                inc_edits_buffer.append(rec)
                         state.high_watermark_updated_unix = newest_ts
                         state.last_synced_catalog_review_count = state.catalog_review_count
                         state.last_incremental_at = _utc_now(now_fn)
                         inc_dirty_states.append(state)
 
-                    if not dry_run and (
-                        len(inc_buffer) >= effective_flush_size or len(inc_dirty_states) >= 1000
+                    if (
+                        len(inc_new_buffer) + len(inc_edits_buffer) >= effective_flush_size
+                        or len(inc_dirty_states) >= 1000
                     ):
-                        assert bq_reviews is not None
-                        _accumulate(
-                            bq_reviews.flush_incremental_chunk(
-                                inc_buffer,
-                                inc_dirty_states,
-                                scraped_at=_utc_now(now_fn),
-                                skip_metrics=skip_metrics,
-                            )
-                        )
-                        inc_buffer.clear()
-                        inc_dirty_states.clear()
+                        _flush_inc()
             except KeyboardInterrupt:
                 interrupted = True
                 logger.warning("KeyboardInterrupt received during Track A; flushing buffered reviews...")
-            except Exception:
+            except BaseException:
                 inc_aborted = True
                 raise
             finally:
-                if not dry_run and not inc_aborted and (inc_buffer or inc_dirty_states):
-                    assert bq_reviews is not None
-                    _accumulate(
-                        bq_reviews.flush_incremental_chunk(
-                            inc_buffer,
-                            inc_dirty_states,
-                            scraped_at=_utc_now(now_fn),
-                            skip_metrics=skip_metrics,
-                        )
-                    )
-                    inc_buffer.clear()
-                    inc_dirty_states.clear()
+                if not inc_aborted:
+                    _flush_inc()
+                progress.maybe_log(
+                    calls=budget.calls_made,
+                    apps_touched=apps_touched,
+                    apps_completed=apps_completed_backfill,
+                    reviews_fetched=reviews_fetched,
+                    reviews_inserted=reviews_inserted,
+                    force=True,
+                )
 
         # ------------------------------------------------------------------
         # Track B: Resumable Historical Backfill (`filter=2`, backfill_cursor)

@@ -28,6 +28,7 @@ from .reviews import ReviewRecord
 logger = logging.getLogger(__name__)
 
 REVIEWS_TABLE_NAME = "steam_reviews"
+REVIEWS_EDITS_TABLE_NAME = "steam_reviews_edits"
 REVIEWS_STAGING_TABLE_NAME = "steam_reviews_staging"
 METRICS_TABLE_NAME = "steam_review_metrics"
 METRICS_STAGING_TABLE_NAME = "steam_review_metrics_staging"
@@ -571,6 +572,10 @@ class BigQueryReviewsStore:
         return f"{self.dataset_id}.{REVIEWS_TABLE_NAME}"
 
     @property
+    def edits_table_id(self) -> str:
+        return f"{self.dataset_id}.{REVIEWS_EDITS_TABLE_NAME}"
+
+    @property
     def reviews_staging_table_id(self) -> str:
         return f"{self.dataset_id}.{REVIEWS_STAGING_TABLE_NAME}"
 
@@ -606,6 +611,14 @@ class BigQueryReviewsStore:
         reviews_tbl.clustering_fields = ["appid", "author_steamid", "recommendationid"]
         self._client.create_table(reviews_tbl, exists_ok=True)
 
+        edits_tbl = bigquery.Table(self.edits_table_id, schema=_REVIEWS_CORE_BQ_SCHEMA)
+        edits_tbl.time_partitioning = bigquery.TimePartitioning(
+            type_=bigquery.TimePartitioningType.YEAR,
+            field="timestamp_updated",
+        )
+        edits_tbl.clustering_fields = ["appid", "recommendationid", "timestamp_updated"]
+        self._client.create_table(edits_tbl, exists_ok=True)
+
         self._client.create_table(
             bigquery.Table(self.reviews_staging_table_id, schema=_REVIEWS_CORE_BQ_SCHEMA),
             exists_ok=True,
@@ -635,7 +648,7 @@ class BigQueryReviewsStore:
         )
 
         # Guard against leftover Sandbox partition expiration silently deleting historical reviews.
-        tables_to_check = [self.reviews_table_id]
+        tables_to_check = [self.reviews_table_id, self.edits_table_id]
         if not skip_metrics:
             tables_to_check.append(self.metrics_table_id)
         for t_id in tables_to_check:
@@ -915,6 +928,81 @@ class BigQueryReviewsStore:
         merge_job.result()
         return len(deduped)
 
+    def _append_core_and_metrics(
+        self,
+        reviews: Sequence[ReviewRecord],
+        scraped_at: datetime,
+        *,
+        label: str,
+        skip_metrics: bool = False,
+    ) -> tuple[int, int]:
+        """Zero-scan WRITE_APPEND into `steam_reviews` (+ optional `steam_review_metrics`)."""
+        unique_reviews = dedupe_reviews(reviews)
+        if not unique_reviews:
+            return 0, 0
+
+        reviews_before, metrics_before = self.get_table_row_counts(skip_metrics=skip_metrics)
+        core_buf = _to_parquet_buffer(reviews_to_core_arrow_table(unique_reviews, scraped_at))
+        core_job = self._client.load_table_from_file(
+            core_buf,
+            self.reviews_table_id,
+            job_config=bigquery.LoadJobConfig(
+                source_format=bigquery.SourceFormat.PARQUET,
+                write_disposition=bigquery.WriteDisposition.WRITE_APPEND,
+                schema=_REVIEWS_CORE_BQ_SCHEMA,
+            ),
+            location=self._location,
+        )
+
+        metrics_job = None
+        metrics_kb = 0.0
+        if not skip_metrics:
+            metrics_buf = _to_parquet_buffer(reviews_to_metrics_arrow_table(unique_reviews, scraped_at))
+            metrics_kb = metrics_buf.getbuffer().nbytes / 1024
+            metrics_job = self._client.load_table_from_file(
+                metrics_buf,
+                self.metrics_table_id,
+                job_config=bigquery.LoadJobConfig(
+                    source_format=bigquery.SourceFormat.PARQUET,
+                    write_disposition=bigquery.WriteDisposition.WRITE_APPEND,
+                    schema=_METRICS_BQ_SCHEMA,
+                ),
+                location=self._location,
+            )
+
+        logger.info(
+            "Appending %d %s reviews (core=%.1f KB, metrics=%.1f KB Parquet) into BigQuery",
+            len(unique_reviews),
+            label,
+            core_buf.getbuffer().nbytes / 1024,
+            metrics_kb,
+        )
+        core_job.result()
+        if metrics_job is not None:
+            metrics_job.result()
+
+        # Zero-cost metadata check on EVERY flush to catch silent partition expiration immediately.
+        reviews_after, metrics_after = self.get_table_row_counts(skip_metrics=skip_metrics)
+        actual_reviews_added = reviews_after - reviews_before
+        if actual_reviews_added != len(unique_reviews):
+            raise RuntimeError(
+                f"{label.capitalize()} flush integrity mismatch on {self.reviews_table_id}: "
+                f"expected +{len(unique_reviews)} rows, BigQuery increased by +{actual_reviews_added} "
+                f"({reviews_before} -> {reviews_after}). Check partition expiration!"
+            )
+
+        metrics_inserted = 0
+        if not skip_metrics and metrics_after is not None and metrics_before is not None:
+            actual_metrics_added = metrics_after - metrics_before
+            if actual_metrics_added != len(unique_reviews):
+                raise RuntimeError(
+                    f"{label.capitalize()} flush integrity mismatch on {self.metrics_table_id}: "
+                    f"expected +{len(unique_reviews)} rows, BigQuery increased by +{actual_metrics_added}."
+                )
+            metrics_inserted = actual_metrics_added
+
+        return actual_reviews_added, metrics_inserted
+
     def flush_backfill_chunk(
         self,
         reviews: Sequence[ReviewRecord],
@@ -924,70 +1012,12 @@ class BigQueryReviewsStore:
         skip_metrics: bool = False,
     ) -> ReviewsFlushStats:
         """Zero-scan WRITE_APPEND flush for strictly historical backfill pages."""
-        unique_reviews = dedupe_reviews(reviews)
-        reviews_inserted = 0
-        metrics_inserted = 0
-
-        if unique_reviews:
-            reviews_before, metrics_before = self.get_table_row_counts(skip_metrics=skip_metrics)
-            core_buf = _to_parquet_buffer(reviews_to_core_arrow_table(unique_reviews, scraped_at))
-            core_job = self._client.load_table_from_file(
-                core_buf,
-                self.reviews_table_id,
-                job_config=bigquery.LoadJobConfig(
-                    source_format=bigquery.SourceFormat.PARQUET,
-                    write_disposition=bigquery.WriteDisposition.WRITE_APPEND,
-                    schema=_REVIEWS_CORE_BQ_SCHEMA,
-                ),
-                location=self._location,
-            )
-
-            metrics_job = None
-            metrics_kb = 0.0
-            if not skip_metrics:
-                metrics_buf = _to_parquet_buffer(reviews_to_metrics_arrow_table(unique_reviews, scraped_at))
-                metrics_kb = metrics_buf.getbuffer().nbytes / 1024
-                metrics_job = self._client.load_table_from_file(
-                    metrics_buf,
-                    self.metrics_table_id,
-                    job_config=bigquery.LoadJobConfig(
-                        source_format=bigquery.SourceFormat.PARQUET,
-                        write_disposition=bigquery.WriteDisposition.WRITE_APPEND,
-                        schema=_METRICS_BQ_SCHEMA,
-                    ),
-                    location=self._location,
-                )
-
-            logger.info(
-                "Appending %d backfill reviews (core=%.1f KB, metrics=%.1f KB Parquet) into BigQuery",
-                len(unique_reviews),
-                core_buf.getbuffer().nbytes / 1024,
-                metrics_kb,
-            )
-            core_job.result()
-            if metrics_job is not None:
-                metrics_job.result()
-
-            # Zero-cost metadata check on EVERY flush to catch silent partition expiration immediately.
-            reviews_after, metrics_after = self.get_table_row_counts(skip_metrics=skip_metrics)
-            actual_reviews_added = reviews_after - reviews_before
-            if actual_reviews_added != len(unique_reviews):
-                raise RuntimeError(
-                    f"Backfill flush integrity mismatch on {self.reviews_table_id}: "
-                    f"expected +{len(unique_reviews)} rows, BigQuery increased by +{actual_reviews_added} "
-                    f"({reviews_before} -> {reviews_after}). Check partition expiration!"
-                )
-            reviews_inserted = actual_reviews_added
-
-            if not skip_metrics and metrics_after is not None and metrics_before is not None:
-                actual_metrics_added = metrics_after - metrics_before
-                if actual_metrics_added != len(unique_reviews):
-                    raise RuntimeError(
-                        f"Backfill flush integrity mismatch on {self.metrics_table_id}: "
-                        f"expected +{len(unique_reviews)} rows, BigQuery increased by +{actual_metrics_added}."
-                    )
-                metrics_inserted = actual_metrics_added
-
+        reviews_inserted, metrics_inserted = self._append_core_and_metrics(
+            reviews,
+            scraped_at,
+            label="backfill",
+            skip_metrics=skip_metrics,
+        )
         states_updated = self.upsert_states(states, scraped_at)
         return ReviewsFlushStats(
             reviews_inserted=reviews_inserted,
@@ -998,104 +1028,56 @@ class BigQueryReviewsStore:
 
     def flush_incremental_chunk(
         self,
-        reviews: Sequence[ReviewRecord],
+        new_reviews: Sequence[ReviewRecord],
+        edit_reviews: Sequence[ReviewRecord],
         states: Sequence[AppReviewSyncState],
         scraped_at: datetime,
         *,
         skip_metrics: bool = False,
     ) -> ReviewsFlushStats:
-        """Partition-pruned MERGE into core `steam_reviews`, inserting metrics ONLY for brand-new reviews."""
-        unique_reviews = dedupe_reviews(reviews)
-        reviews_inserted = 0
-        reviews_updated = 0
-        metrics_inserted = 0
+        """Zero-scan WRITE_APPEND flush: brand-new reviews -> `steam_reviews`, edits -> `steam_reviews_edits`."""
+        ts_utc = _ensure_utc(scraped_at)
+        reviews_inserted, metrics_inserted = self._append_core_and_metrics(
+            new_reviews,
+            ts_utc,
+            label="incremental new",
+            skip_metrics=skip_metrics,
+        )
 
-        if unique_reviews:
-            ts_utc = _ensure_utc(scraped_at)
-            core_buf = _to_parquet_buffer(reviews_to_core_arrow_table(unique_reviews, ts_utc))
-            core_load = self._client.load_table_from_file(
-                core_buf,
-                self.reviews_staging_table_id,
+        edits_inserted = 0
+        unique_edits = dedupe_reviews(edit_reviews)
+        if unique_edits:
+            edits_buf = _to_parquet_buffer(reviews_to_core_arrow_table(unique_edits, ts_utc))
+            edits_job = self._client.load_table_from_file(
+                edits_buf,
+                self.edits_table_id,
                 job_config=bigquery.LoadJobConfig(
                     source_format=bigquery.SourceFormat.PARQUET,
-                    write_disposition=bigquery.WriteDisposition.WRITE_TRUNCATE,
+                    write_disposition=bigquery.WriteDisposition.WRITE_APPEND,
                     schema=_REVIEWS_CORE_BQ_SCHEMA,
                 ),
                 location=self._location,
             )
-
-            metrics_load = None
-            metrics_kb = 0.0
-            if not skip_metrics:
-                metrics_buf = _to_parquet_buffer(reviews_to_metrics_arrow_table(unique_reviews, ts_utc))
-                metrics_kb = metrics_buf.getbuffer().nbytes / 1024
-                metrics_load = self._client.load_table_from_file(
-                    metrics_buf,
-                    self.metrics_staging_table_id,
-                    job_config=bigquery.LoadJobConfig(
-                        source_format=bigquery.SourceFormat.PARQUET,
-                        write_disposition=bigquery.WriteDisposition.WRITE_TRUNCATE,
-                        schema=_METRICS_BQ_SCHEMA,
-                    ),
-                    location=self._location,
-                )
-
             logger.info(
-                "Staging %d incremental reviews (core=%.1f KB, metrics=%.1f KB Parquet)",
-                len(unique_reviews),
-                core_buf.getbuffer().nbytes / 1024,
-                metrics_kb,
+                "Appending %d edit/overlap reviews (%.1f KB Parquet) into %s",
+                len(unique_edits),
+                edits_buf.getbuffer().nbytes / 1024,
+                self.edits_table_id,
             )
-            core_load.result()
-            if metrics_load is not None:
-                metrics_load.result()
+            edits_job.result()
+            edits_inserted = len(unique_edits)
 
-            created_dts = [_safe_review_ts(r.timestamp_created_unix, ts_utc) for r in unique_reviews]
-            min_month_start, max_month_end = _month_bounds(created_dts)
-            prune_config = bigquery.QueryJobConfig(
-                query_parameters=[
-                    bigquery.ScalarQueryParameter("min_month_start", "TIMESTAMP", min_month_start),
-                    bigquery.ScalarQueryParameter("max_month_end", "TIMESTAMP", max_month_end),
-                ]
-            )
-
-            # 1. Insert metrics ONLY for brand-new reviews BEFORE merging into steam_reviews.
-            if not skip_metrics:
-                metrics_ins_job = self._client.query(
-                    build_new_metrics_insert_sql(
-                        self.metrics_table_id,
-                        self.metrics_staging_table_id,
-                        self.reviews_table_id,
-                    ),
-                    job_config=prune_config,
-                    location=self._location,
-                )
-                metrics_ins_job.result()
-                m_stats = getattr(metrics_ins_job, "dml_stats", None)
-                metrics_inserted = int(getattr(m_stats, "inserted_row_count", 0) or 0)
-
-            # 2. MERGE into core steam_reviews (updates ONLY on author edits / refunded change).
-            merge_job = self._client.query(
-                build_reviews_merge_sql(self.reviews_table_id, self.reviews_staging_table_id),
-                job_config=prune_config,
-                location=self._location,
-            )
-            merge_job.result()
-            r_stats = getattr(merge_job, "dml_stats", None)
-            reviews_inserted = int(getattr(r_stats, "inserted_row_count", 0) or 0)
-            reviews_updated = int(getattr(r_stats, "updated_row_count", 0) or 0)
-
-            logger.info(
-                "Incremental MERGE complete: reviews_inserted=%d reviews_updated=%d metrics_inserted=%d",
-                reviews_inserted,
-                reviews_updated,
-                metrics_inserted,
-            )
-
-        states_updated = self.upsert_states(states, scraped_at)
+        states_updated = self.upsert_states(states, ts_utc)
+        logger.info(
+            "Incremental flush complete: new_reviews=%d edit_reviews=%d metrics=%d states=%d",
+            reviews_inserted,
+            edits_inserted,
+            metrics_inserted,
+            states_updated,
+        )
         return ReviewsFlushStats(
             reviews_inserted=reviews_inserted,
-            reviews_updated=reviews_updated,
+            reviews_updated=edits_inserted,
             metrics_inserted=metrics_inserted,
             states_updated=states_updated,
         )
