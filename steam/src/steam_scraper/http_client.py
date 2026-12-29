@@ -42,7 +42,7 @@ class SteamHttpClient:
         *,
         min_interval_seconds: float = 1.0,
         adaptive_pacing: bool = True,
-        max_interval_seconds: float = 10.0,
+        max_interval_seconds: float = 20.0,
         backoff_factor: float = 1.25,
         soft_backoff_step_seconds: float = 0.25,
         recovery_streak: int = 25,
@@ -196,6 +196,9 @@ class SteamHttpClient:
 
             if resp.status_code == 429:
                 self._on_rate_limited(attempt=attempt)
+                if attempt == 0:
+                    safe_headers = redact_secrets(str(dict(resp.headers)), self._api_key)
+                    logger.warning("Steam API HTTP 429 headers from %s: %s", url, safe_headers)
 
             if resp.status_code in _RETRYABLE_STATUS_CODES and attempt < self._max_retries:
                 delay = self._backoff_seconds(attempt, resp.headers.get("Retry-After"))
