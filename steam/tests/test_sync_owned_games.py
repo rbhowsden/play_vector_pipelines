@@ -176,6 +176,19 @@ class TestOwnedGamesStoreAndSync(unittest.TestCase):
         sql = build_owned_games_state_merge_sql("p.d.state", "p.d.stg", buckets=list(range(250)))
         self.assertNotIn("IN (", sql)
 
+    def test_fetch_panel_applies_active_days_only_to_initial_enrollment(self) -> None:
+        mock_bq = MagicMock()
+        mock_bq.query.return_value.result.return_value = [{"steamid": "76561198000000001"}]
+        store = BigQueryOwnedGamesStore(project_id="p", dataset="d", client=mock_bq)
+
+        ids = store.fetch_panel_player_ids(bucket_min=0, bucket_max=49, active_days=90, refresh_stale_days=14)
+        self.assertEqual(ids, ["76561198000000001"])
+        sql = mock_bq.query.call_args.args[0]
+        self.assertIn(
+            "((owned_games_synced_at IS NULL AND last_review_at >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL @active_days DAY)) OR (owned_games_public = TRUE AND owned_games_synced_at < TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL @refresh_stale_days DAY)))",
+            sql,
+        )
+
     def test_hybrid_both_mode_runs_panel_then_sweep_and_flushes_on_row_threshold(self) -> None:
         fixed_now = datetime(2026, 12, 29, 3, 0, 0, tzinfo=timezone.utc)
         client = MagicMock()

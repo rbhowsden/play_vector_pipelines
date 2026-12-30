@@ -364,14 +364,6 @@ class BigQueryOwnedGamesStore:
         if refresh_stale_days < 1:
             raise ValueError("refresh_stale_days must be >= 1")
 
-        where_clauses = [
-            "steamid_bucket BETWEEN @bucket_min AND @bucket_max",
-            "is_profile_public = TRUE",
-            (
-                "(owned_games_synced_at IS NULL OR "
-                "(owned_games_public = TRUE AND owned_games_synced_at < TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL @refresh_stale_days DAY)))"
-            ),
-        ]
         params: list[bigquery.ScalarQueryParameter] = [
             bigquery.ScalarQueryParameter("bucket_min", "INT64", int(bucket_min)),
             bigquery.ScalarQueryParameter("bucket_max", "INT64", int(bucket_max)),
@@ -379,10 +371,23 @@ class BigQueryOwnedGamesStore:
             bigquery.ScalarQueryParameter("limit", "INT64", int(limit)),
         ]
         if active_days is not None and active_days > 0:
-            where_clauses.append(
-                "last_review_at >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL @active_days DAY)"
+            enrollment_clause = (
+                "(owned_games_synced_at IS NULL "
+                "AND last_review_at >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL @active_days DAY))"
             )
             params.append(bigquery.ScalarQueryParameter("active_days", "INT64", int(active_days)))
+        else:
+            enrollment_clause = "owned_games_synced_at IS NULL"
+
+        revisit_clause = (
+            "(owned_games_public = TRUE "
+            "AND owned_games_synced_at < TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL @refresh_stale_days DAY))"
+        )
+        where_clauses = [
+            "steamid_bucket BETWEEN @bucket_min AND @bucket_max",
+            "is_profile_public = TRUE",
+            f"({enrollment_clause} OR {revisit_clause})",
+        ]
 
         sql = f"""
         SELECT steamid
