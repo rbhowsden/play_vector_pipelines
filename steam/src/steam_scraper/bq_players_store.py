@@ -33,7 +33,7 @@ import pyarrow.parquet as pq
 from google.cloud import bigquery
 
 from .bq_reviews_store import REVIEWS_TABLE_NAME
-from .players import FriendRecord, PlayerSummaryRecord
+from .players import FriendListResult, FriendRecord, PlayerSummaryRecord
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +43,7 @@ PLAYERS_STAGING_TABLE_NAME = "steam_players_staging"
 PLAYERS_HISTORY_TABLE_NAME = "steam_players_history"
 PLAYER_FRIENDS_TABLE_NAME = "steam_player_friends"
 PLAYER_FRIENDS_STAGING_TABLE_NAME = "steam_player_friends_staging"
+PLAYER_FRIENDS_STATE_STAGING_TABLE_NAME = "steam_player_friends_state_staging"
 
 NUM_STEAMID_BUCKETS = 1000
 _MIN_VALID_UNIX_TS = 946_684_800  # 2000-01-01T00:00:00Z
@@ -126,6 +127,18 @@ class FriendsFlushStats:
     staged_rows: int
     buckets_touched: int
     friends_merged: int
+
+
+@dataclass(frozen=True)
+class FriendsSyncFlushStats:
+    """Summary metrics from flushing `GetFriendList` edges + `player_sync_state` updates."""
+
+    players_flushed: int
+    public_players: int
+    private_players: int
+    friend_edges_merged: int
+    buckets_touched: int
+    sync_state_updated: int
 
 
 def compute_profile_hash(
@@ -263,6 +276,15 @@ _FRIENDS_STAGING_ARROW_SCHEMA = pa.schema(
     ]
 )
 
+_FRIENDS_STATE_STAGING_ARROW_SCHEMA = pa.schema(
+    [
+        pa.field("steamid", pa.string(), nullable=False),
+        pa.field("steamid_bucket", pa.int64(), nullable=False),
+        pa.field("friends_public", pa.bool_(), nullable=False),
+        pa.field("synced_at", pa.timestamp("us", tz="UTC"), nullable=False),
+    ]
+)
+
 _PLAYER_SYNC_STATE_BQ_SCHEMA = [
     bigquery.SchemaField("steamid", "STRING", mode="REQUIRED"),
     bigquery.SchemaField("steamid_bucket", "INT64", mode="REQUIRED"),
@@ -349,6 +371,13 @@ _PLAYER_FRIENDS_BQ_SCHEMA = [
     bigquery.SchemaField("last_synced_at", "TIMESTAMP", mode="REQUIRED"),
 ]
 
+_PLAYER_FRIENDS_STATE_STAGING_BQ_SCHEMA = [
+    bigquery.SchemaField("steamid", "STRING", mode="REQUIRED"),
+    bigquery.SchemaField("steamid_bucket", "INT64", mode="REQUIRED"),
+    bigquery.SchemaField("friends_public", "BOOL", mode="REQUIRED"),
+    bigquery.SchemaField("synced_at", "TIMESTAMP", mode="REQUIRED"),
+]
+
 _NON_PK_PLAYER_COLUMNS = [
     f.name for f in _PLAYERS_PAYLOAD_BQ_FIELDS if f.name not in {"steamid", "steamid_bucket"}
 ]
@@ -427,6 +456,24 @@ def friends_to_arrow_table(
             "synced_at": [ts] * len(deduped),
         },
         schema=_FRIENDS_STAGING_ARROW_SCHEMA,
+    )
+
+
+def friend_results_to_state_arrow_table(
+    results: Sequence[FriendListResult],
+    synced_at: datetime,
+) -> pa.Table:
+    """Convert FriendListResults into a typed PyArrow table for `player_sync_state` updates."""
+    ts = _ensure_utc(synced_at)
+    deduped = list({r.steamid: r for r in results}.values())
+    return pa.table(
+        {
+            "steamid": [r.steamid for r in deduped],
+            "steamid_bucket": [compute_steamid_bucket(r.steamid) for r in deduped],
+            "friends_public": [r.is_public for r in deduped],
+            "synced_at": [ts] * len(deduped),
+        },
+        schema=_FRIENDS_STATE_STAGING_ARROW_SCHEMA,
     )
 
 
@@ -775,6 +822,26 @@ def build_friends_merge_sql(
     """
 
 
+def build_friends_sync_state_update_sql(
+    sync_state_table_id: str,
+    staging_table_id: str,
+    *,
+    buckets: Sequence[int] | None = None,
+) -> str:
+    """Build partition-pruned MERGE updating `friends_public` & `friends_synced_at`."""
+    bucket_filter = _format_bucket_filter("T", buckets)
+    return f"""
+    MERGE `{sync_state_table_id}` AS T
+    USING `{staging_table_id}` AS S
+    ON T.steamid_bucket = S.steamid_bucket AND T.steamid = S.steamid{bucket_filter}
+    WHEN MATCHED THEN
+        UPDATE SET
+            friends_public = S.friends_public,
+            friends_synced_at = S.synced_at,
+            updated_at = S.synced_at
+    """
+
+
 class BigQueryPlayersStore:
     """Manages BigQuery tables for player sync state, summaries, history, and friends."""
 
@@ -820,6 +887,10 @@ class BigQueryPlayersStore:
         return f"{self.dataset_id}.{PLAYER_FRIENDS_STAGING_TABLE_NAME}"
 
     @property
+    def friends_state_staging_table_id(self) -> str:
+        return f"{self.dataset_id}.{PLAYER_FRIENDS_STATE_STAGING_TABLE_NAME}"
+
+    @property
     def reviews_table_id(self) -> str:
         return f"{self.dataset_id}.{REVIEWS_TABLE_NAME}"
 
@@ -863,6 +934,12 @@ class BigQueryPlayersStore:
             schema=_PLAYER_FRIENDS_STAGING_BQ_SCHEMA,
         )
         self._client.create_table(friends_staging, exists_ok=True)
+
+        friends_state_staging = bigquery.Table(
+            self.friends_state_staging_table_id,
+            schema=_PLAYER_FRIENDS_STATE_STAGING_BQ_SCHEMA,
+        )
+        self._client.create_table(friends_state_staging, exists_ok=True)
 
     def seed_from_reviews(self) -> int:
         """MERGE distinct review authors from `steam_reviews` into `player_sync_state`."""
@@ -1079,4 +1156,108 @@ class BigQueryPlayersStore:
             staged_rows=arrow_table.num_rows,
             buckets_touched=len(buckets),
             friends_merged=friends_merged,
+        )
+
+    def fetch_unsynced_friends_player_ids(
+        self,
+        *,
+        limit: int,
+        bucket: int | None = None,
+        bucket_min: int | None = None,
+        bucket_max: int | None = None,
+        active_days: int | None = None,
+        only_public_profiles: bool = True,
+    ) -> list[str]:
+        """Return players needing `GetFriendList` sync, ordered by bucket for pruned MERGEs."""
+        where_clauses = ["friends_synced_at IS NULL"]
+        params: list[bigquery.ScalarQueryParameter] = [
+            bigquery.ScalarQueryParameter("limit", "INT64", limit),
+        ]
+        if only_public_profiles:
+            where_clauses.append("is_profile_public = TRUE")
+        if bucket is not None:
+            where_clauses.append("steamid_bucket = @bucket")
+            params.append(bigquery.ScalarQueryParameter("bucket", "INT64", bucket))
+        else:
+            if bucket_min is not None:
+                where_clauses.append("steamid_bucket >= @bucket_min")
+                params.append(bigquery.ScalarQueryParameter("bucket_min", "INT64", bucket_min))
+            if bucket_max is not None:
+                where_clauses.append("steamid_bucket <= @bucket_max")
+                params.append(bigquery.ScalarQueryParameter("bucket_max", "INT64", bucket_max))
+        if active_days is not None:
+            where_clauses.append(
+                "last_review_at >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL @active_days DAY)"
+            )
+            params.append(bigquery.ScalarQueryParameter("active_days", "INT64", active_days))
+
+        sql = f"""
+        SELECT steamid
+        FROM `{self.sync_state_table_id}`
+        WHERE {' AND '.join(where_clauses)}
+        ORDER BY steamid_bucket ASC, last_review_at DESC NULLS LAST, steamid ASC
+        LIMIT @limit
+        """
+        job_config = bigquery.QueryJobConfig(query_parameters=params)
+        rows = self._client.query(sql, job_config=job_config, location=self.location).result()
+        return [str(row["steamid"]) for row in rows]
+
+    def flush_friends_results(
+        self,
+        results: Sequence[FriendListResult],
+        *,
+        synced_at: datetime,
+    ) -> FriendsSyncFlushStats:
+        """Flush friend edges into `steam_player_friends` and update `player_sync_state`."""
+        if not results:
+            return FriendsSyncFlushStats(
+                players_flushed=0,
+                public_players=0,
+                private_players=0,
+                friend_edges_merged=0,
+                buckets_touched=0,
+                sync_state_updated=0,
+            )
+
+        deduped = list({r.steamid: r for r in results}.values())
+        public_players = sum(1 for r in deduped if r.is_public)
+        private_players = len(deduped) - public_players
+        all_edges = [edge for r in deduped if r.is_public for edge in r.friends]
+
+        edges_merged = 0
+        if all_edges:
+            edge_stats = self.flush_friends_batch(all_edges, synced_at=synced_at)
+            edges_merged = edge_stats.friends_merged
+
+        buckets = sorted({compute_steamid_bucket(r.steamid) for r in deduped})
+        state_table = friend_results_to_state_arrow_table(deduped, synced_at=synced_at)
+        load_config = bigquery.LoadJobConfig(
+            source_format=bigquery.SourceFormat.PARQUET,
+            write_disposition=bigquery.WriteDisposition.WRITE_TRUNCATE,
+            schema=_PLAYER_FRIENDS_STATE_STAGING_BQ_SCHEMA,
+        )
+        load_job = self._client.load_table_from_file(
+            _to_parquet_buffer(state_table),
+            self.friends_state_staging_table_id,
+            job_config=load_config,
+            location=self.location,
+        )
+        load_job.result()
+
+        state_sql = build_friends_sync_state_update_sql(
+            self.sync_state_table_id,
+            self.friends_state_staging_table_id,
+            buckets=buckets,
+        )
+        state_job = self._client.query(state_sql, location=self.location)
+        state_job.result()
+        sync_state_updated = int(state_job.num_dml_affected_rows or 0)
+
+        return FriendsSyncFlushStats(
+            players_flushed=len(deduped),
+            public_players=public_players,
+            private_players=private_players,
+            friend_edges_merged=edges_merged,
+            buckets_touched=len(buckets),
+            sync_state_updated=sync_state_updated,
         )
