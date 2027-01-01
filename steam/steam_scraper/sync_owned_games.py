@@ -12,12 +12,9 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-import pyarrow as pa
 from google.cloud import bigquery
 
 from .bq import (
-    MAX_VALID_UNIX_TS,
-    MIN_VALID_UNIX_TS,
     bq_env,
     bucket_filter,
     check_no_partition_expiration,
@@ -25,8 +22,11 @@ from .bq import (
     ensure_datasets,
     ensure_pipeline_runs,
     ensure_player_sync_state,
-    load_parquet,
+    ensure_table,
+    load_rows_parquet,
+    load_sql,
     record_run,
+    rows_to_arrow_table,
     safe_record_failed_run,
     table_to_parquet_buffer,
     unix_to_utc,
@@ -38,32 +38,31 @@ logger = logging.getLogger(__name__)
 OWNED_GAMES_URL = "https://api.steampowered.com/IPlayerService/GetOwnedGames/v1/"
 SUMMARIES_URL = "https://api.steampowered.com/ISteamUser/GetPlayerSummaries/v2/"
 
-_SNAPSHOTS_SCHEMA = pa.schema([
-    pa.field("dt", pa.date32(), nullable=False),
-    pa.field("snapshot_at", pa.timestamp("us", tz="UTC"), nullable=False),
-    pa.field("steamid", pa.string(), nullable=False),
-    pa.field("steamid_bucket", pa.int64(), nullable=False),
-    pa.field("appid", pa.int64(), nullable=False),
-    pa.field("playtime_forever", pa.int64(), nullable=False),
-    pa.field("playtime_2weeks", pa.int64(), nullable=True),
-    pa.field("playtime_windows_forever", pa.int64(), nullable=False),
-    pa.field("playtime_mac_forever", pa.int64(), nullable=False),
-    pa.field("playtime_linux_forever", pa.int64(), nullable=False),
-    pa.field("playtime_deck_forever", pa.int64(), nullable=False),
-    pa.field("rtime_last_played", pa.timestamp("us", tz="UTC"), nullable=True),
-    pa.field("playtime_disconnected", pa.int64(), nullable=False),
-])
+OWNED_GAMES_SNAPSHOTS_BQ_SCHEMA = [
+    bigquery.SchemaField("dt", "DATE", mode="REQUIRED"),
+    bigquery.SchemaField("snapshot_at", "TIMESTAMP", mode="REQUIRED"),
+    bigquery.SchemaField("steamid", "STRING", mode="REQUIRED"),
+    bigquery.SchemaField("steamid_bucket", "INT64", mode="REQUIRED"),
+    bigquery.SchemaField("appid", "INT64", mode="REQUIRED"),
+    bigquery.SchemaField("playtime_forever", "INT64", mode="REQUIRED"),
+    bigquery.SchemaField("playtime_2weeks", "INT64", mode="NULLABLE"),
+    bigquery.SchemaField("playtime_windows_forever", "INT64", mode="REQUIRED"),
+    bigquery.SchemaField("playtime_mac_forever", "INT64", mode="REQUIRED"),
+    bigquery.SchemaField("playtime_linux_forever", "INT64", mode="REQUIRED"),
+    bigquery.SchemaField("playtime_deck_forever", "INT64", mode="REQUIRED"),
+    bigquery.SchemaField("rtime_last_played", "TIMESTAMP", mode="NULLABLE"),
+    bigquery.SchemaField("playtime_disconnected", "INT64", mode="REQUIRED"),
+]
 
-_SYNC_LOG_SCHEMA = pa.schema([
-    pa.field("dt", pa.date32(), nullable=False),
-    pa.field("snapshot_at", pa.timestamp("us", tz="UTC"), nullable=False),
-    pa.field("steamid", pa.string(), nullable=False),
-    pa.field("steamid_bucket", pa.int64(), nullable=False),
-    pa.field("is_public", pa.bool_(), nullable=False),
-    pa.field("game_count", pa.int64(), nullable=False),
-    pa.field("last_played_at", pa.timestamp("us", tz="UTC"), nullable=True),
-])
-
+OWNED_GAMES_SYNC_LOG_BQ_SCHEMA = [
+    bigquery.SchemaField("dt", "DATE", mode="REQUIRED"),
+    bigquery.SchemaField("snapshot_at", "TIMESTAMP", mode="REQUIRED"),
+    bigquery.SchemaField("steamid", "STRING", mode="REQUIRED"),
+    bigquery.SchemaField("steamid_bucket", "INT64", mode="REQUIRED"),
+    bigquery.SchemaField("is_public", "BOOL", mode="REQUIRED"),
+    bigquery.SchemaField("game_count", "INT64", mode="REQUIRED"),
+    bigquery.SchemaField("last_played_at", "TIMESTAMP", mode="NULLABLE"),
+]
 
 def fetch_owned_games(http: SteamHttpClient, steamid: str) -> dict:
     """Fetch a player's owned/played games; empty `{}` response means private Game Details."""
@@ -78,7 +77,7 @@ def fetch_owned_games(http: SteamHttpClient, steamid: str) -> dict:
 
     games = []
     for g in resp.get("games") or []:
-        rlp = int(g["rtime_last_played"]) if g.get("rtime_last_played") and int(g["rtime_last_played"]) > 0 else None
+        rlp = unix_to_utc(int(g["rtime_last_played"])) if g.get("rtime_last_played") else None
         games.append({
             "steamid": sid,
             "appid": int(g["appid"]),
@@ -88,83 +87,52 @@ def fetch_owned_games(http: SteamHttpClient, steamid: str) -> dict:
             "playtime_mac_forever": int(g.get("playtime_mac_forever") or 0),
             "playtime_linux_forever": int(g.get("playtime_linux_forever") or 0),
             "playtime_deck_forever": int(g.get("playtime_deck_forever") or 0),
-            "rtime_last_played_unix": rlp,
+            "rtime_last_played": rlp,
             "playtime_disconnected": int(g.get("playtime_disconnected") or 0),
         })
     gc = int(resp["game_count"]) if resp.get("game_count") not in (None, "") else len(games)
     return {"steamid": sid, "is_public": True, "game_count": gc, "games": games}
 
 
-def observations_to_tables(observations: list[tuple[dict, datetime]]) -> tuple[pa.Table, pa.Table]:
-    """Build `(snapshots_table, sync_log_table)` deduping latest observation per steamid."""
+def observations_to_rows(observations: list[tuple[dict, datetime]]) -> tuple[list[dict], list[dict]]:
+    """Build `(snapshot_rows, sync_log_rows)` deduping latest observation per steamid."""
     deduped = list({obs[0]["steamid"]: obs for obs in observations}.values())
-
-    snap_rows: list[tuple[datetime, int, dict]] = []
+    snap_rows: list[dict] = []
+    log_rows: list[dict] = []
     for res, snap_at in deduped:
-        if not res["is_public"] or not res["games"]:
-            continue
         bkt = compute_steamid_bucket(res["steamid"])
-        by_app = {g["appid"]: g for g in res["games"]}
-        for g in by_app.values():
-            snap_rows.append((snap_at, bkt, g))
-
-    snap_tbl = pa.table(
-        {
-            "dt": [s.date() for s, _, _ in snap_rows],
-            "snapshot_at": [s for s, _, _ in snap_rows],
-            "steamid": [g["steamid"] for _, _, g in snap_rows],
-            "steamid_bucket": [b for _, b, _ in snap_rows],
-            "appid": [g["appid"] for _, _, g in snap_rows],
-            "playtime_forever": [g["playtime_forever"] for _, _, g in snap_rows],
-            "playtime_2weeks": [g["playtime_2weeks"] for _, _, g in snap_rows],
-            "playtime_windows_forever": [g["playtime_windows_forever"] for _, _, g in snap_rows],
-            "playtime_mac_forever": [g["playtime_mac_forever"] for _, _, g in snap_rows],
-            "playtime_linux_forever": [g["playtime_linux_forever"] for _, _, g in snap_rows],
-            "playtime_deck_forever": [g["playtime_deck_forever"] for _, _, g in snap_rows],
-            "rtime_last_played": [unix_to_utc(g["rtime_last_played_unix"]) for _, _, g in snap_rows],
-            "playtime_disconnected": [g["playtime_disconnected"] for _, _, g in snap_rows],
-        },
-        schema=_SNAPSHOTS_SCHEMA,
-    )
-
-    def _max_played(games: list[dict]) -> datetime | None:
-        valid = [g["rtime_last_played_unix"] for g in games if g["rtime_last_played_unix"] and MIN_VALID_UNIX_TS <= g["rtime_last_played_unix"] <= MAX_VALID_UNIX_TS]
-        return datetime.fromtimestamp(max(valid), tz=timezone.utc) if valid else None
-
-    log_tbl = pa.table(
-        {
-            "dt": [snap.date() for _, snap in deduped],
-            "snapshot_at": [snap for _, snap in deduped],
-            "steamid": [res["steamid"] for res, _ in deduped],
-            "steamid_bucket": [compute_steamid_bucket(res["steamid"]) for res, _ in deduped],
-            "is_public": [res["is_public"] for res, _ in deduped],
-            "game_count": [res["game_count"] for res, _ in deduped],
-            "last_played_at": [_max_played(res["games"]) if res["is_public"] else None for res, _ in deduped],
-        },
-        schema=_SYNC_LOG_SCHEMA,
-    )
-    return snap_tbl, log_tbl
+        valid_played = [g["rtime_last_played"] for g in res["games"] if g["rtime_last_played"] is not None] if res["is_public"] else []
+        log_rows.append({
+            "dt": snap_at.date(),
+            "snapshot_at": snap_at,
+            "steamid": res["steamid"],
+            "steamid_bucket": bkt,
+            "is_public": res["is_public"],
+            "game_count": res["game_count"],
+            "last_played_at": max(valid_played) if valid_played else None,
+        })
+        if res["is_public"] and res["games"]:
+            for g in {g["appid"]: g for g in res["games"]}.values():
+                snap_rows.append({**g, "dt": snap_at.date(), "snapshot_at": snap_at, "steamid_bucket": bkt})
+    return snap_rows, log_rows
 
 
 def _ensure_tables(bq: bigquery.Client, ds_id: str, location: str) -> None:
     ensure_player_sync_state(bq, ds_id, location)
-    bq.query(f"""
-    CREATE TABLE IF NOT EXISTS `{ds_id}.player_games_snapshots` (
-        dt DATE NOT NULL, snapshot_at TIMESTAMP NOT NULL, steamid STRING NOT NULL,
-        steamid_bucket INT64 NOT NULL, appid INT64 NOT NULL, playtime_forever INT64 NOT NULL,
-        playtime_2weeks INT64, playtime_windows_forever INT64 NOT NULL,
-        playtime_mac_forever INT64 NOT NULL, playtime_linux_forever INT64 NOT NULL,
-        playtime_deck_forever INT64 NOT NULL, rtime_last_played TIMESTAMP,
-        playtime_disconnected INT64 NOT NULL
-    ) PARTITION BY dt CLUSTER BY steamid, appid
-    """, location=location).result()
-    bq.query(f"""
-    CREATE TABLE IF NOT EXISTS `{ds_id}.player_games_sync_log` (
-        dt DATE NOT NULL, snapshot_at TIMESTAMP NOT NULL, steamid STRING NOT NULL,
-        steamid_bucket INT64 NOT NULL, is_public BOOL NOT NULL, game_count INT64 NOT NULL,
-        last_played_at TIMESTAMP
-    ) PARTITION BY dt CLUSTER BY steamid
-    """, location=location).result()
+    ensure_table(
+        bq,
+        f"{ds_id}.player_games_snapshots",
+        OWNED_GAMES_SNAPSHOTS_BQ_SCHEMA,
+        time_partitioning=bigquery.TimePartitioning(type_=bigquery.TimePartitioningType.DAY, field="dt"),
+        clustering_fields=["steamid", "appid"],
+    )
+    ensure_table(
+        bq,
+        f"{ds_id}.player_games_sync_log",
+        OWNED_GAMES_SYNC_LOG_BQ_SCHEMA,
+        time_partitioning=bigquery.TimePartitioning(type_=bigquery.TimePartitioningType.DAY, field="dt"),
+        clustering_fields=["steamid"],
+    )
     check_no_partition_expiration(bq, [f"{ds_id}.player_games_snapshots", f"{ds_id}.player_games_sync_log"])
 
 
@@ -198,7 +166,7 @@ def run_owned_games_sync(
 
     bq = bigquery.Client(project=project, location=location)
     ensure_datasets(bq, project, dataset, staging, location)
-    ensure_pipeline_runs(bq, ds_id, location)
+    ensure_pipeline_runs(bq, ds_id)
     _ensure_tables(bq, ds_id, location)
 
     run_id = uuid.uuid4().hex[:12]
@@ -226,12 +194,12 @@ def run_owned_games_sync(
             return
         try:
             buckets = sorted({compute_steamid_bucket(res["steamid"]) for res, _ in buf})
-            snap_tbl, log_arrow = observations_to_tables(buf)
-            if snap_tbl.num_rows > 0:
-                load_parquet(bq, snaps_tbl, snap_tbl, write_disposition="WRITE_APPEND", location=location)
-                games_appended += snap_tbl.num_rows
+            snap_rows, log_rows = observations_to_rows(buf)
+            if snap_rows:
+                load_rows_parquet(bq, snaps_tbl, snap_rows, OWNED_GAMES_SNAPSHOTS_BQ_SCHEMA, write_disposition="WRITE_APPEND", location=location)
+                games_appended += len(snap_rows)
 
-            log_bytes = table_to_parquet_buffer(log_arrow).getvalue()
+            log_bytes = table_to_parquet_buffer(rows_to_arrow_table(log_rows, OWNED_GAMES_SYNC_LOG_BQ_SCHEMA)).getvalue()
             for target_tbl, disp in ((log_tbl, "WRITE_APPEND"), (state_stg, "WRITE_TRUNCATE")):
                 bq.load_table_from_file(
                     io.BytesIO(log_bytes), target_tbl,
@@ -239,23 +207,13 @@ def run_owned_games_sync(
                     location=location,
                 ).result()
 
-            m_job = bq.query(f"""
-            MERGE `{state_tbl}` T USING `{state_stg}` S
-            ON T.steamid_bucket = S.steamid_bucket AND T.steamid = S.steamid{bucket_filter("T", buckets)}
-            WHEN MATCHED THEN UPDATE SET
-                owned_games_public = S.is_public, owned_games_synced_at = S.snapshot_at,
-                last_played_at = COALESCE(S.last_played_at, T.last_played_at), updated_at = S.snapshot_at
-            WHEN NOT MATCHED THEN INSERT (
-                steamid, steamid_bucket, first_source, sources, review_count, found_in_api,
-                is_profile_public, owned_games_public, last_played_at, owned_games_synced_at, first_seen_at, updated_at
-            ) VALUES (
-                S.steamid, S.steamid_bucket, 'direct', ['direct'], 0, TRUE,
-                S.is_public, S.is_public, S.last_played_at, S.snapshot_at, S.snapshot_at, S.snapshot_at
+            m_job = bq.query(
+                load_sql("owned_games_state_merge.sql", state_tbl=state_tbl, staging_tbl=state_stg, bucket_filter=bucket_filter("T", buckets)),
+                location=location,
             )
-            """, location=location)
             m_job.result()
             state_updated += int(m_job.num_dml_affected_rows or 0)
-            logger.info("Flushed %d players (+%d games) across %d bucket(s)", len(buf), snap_tbl.num_rows, len(buckets))
+            logger.info("Flushed %d players (+%d games) across %d bucket(s)", len(buf), len(snap_rows), len(buckets))
             buf.clear()
             buf_games = 0
         except BaseException:
@@ -285,14 +243,11 @@ def run_owned_games_sync(
                             params.append(bigquery.ScalarQueryParameter("active_days", "INT64", active_days))
                         else:
                             enroll = "owned_games_synced_at IS NULL"
-                        rows = bq.query(f"""
-                        SELECT steamid FROM `{state_tbl}`
-                        WHERE steamid_bucket BETWEEN @bucket_min AND @bucket_max
-                          AND is_profile_public = TRUE AND (owned_games_public IS NULL OR owned_games_public = TRUE)
-                          AND ({enroll} OR (owned_games_public = TRUE AND owned_games_synced_at < TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL @stale_days DAY)))
-                        ORDER BY steamid_bucket ASC, owned_games_synced_at ASC NULLS FIRST, last_review_at DESC NULLS LAST, steamid ASC
-                        LIMIT @limit
-                        """, job_config=bigquery.QueryJobConfig(query_parameters=params), location=location).result()
+                        rows = bq.query(
+                            load_sql("owned_games_panel_candidates.sql", state_tbl=state_tbl, enroll_clause=enroll),
+                            job_config=bigquery.QueryJobConfig(query_parameters=params),
+                            location=location,
+                        ).result()
                         steamids = [str(r["steamid"]) for r in rows]
                     else:
                         clauses = ["is_profile_public = TRUE", "(owned_games_public IS NULL OR owned_games_public = TRUE)", "owned_games_synced_at IS NULL",
@@ -306,8 +261,14 @@ def run_owned_games_sync(
                             clauses.append("last_review_at >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL @active_days DAY)")
                             params.append(bigquery.ScalarQueryParameter("active_days", "INT64", active_days))
                         rows = bq.query(
-                            f"SELECT steamid FROM `{state_tbl}` WHERE {' AND '.join(clauses)} ORDER BY steamid_bucket ASC, last_review_at DESC NULLS LAST, steamid ASC LIMIT @limit",
-                            job_config=bigquery.QueryJobConfig(query_parameters=params), location=location,
+                            load_sql(
+                                "steamid_candidates.sql",
+                                state_tbl=state_tbl,
+                                where_clause=" AND ".join(clauses),
+                                order_sql="steamid_bucket ASC, last_review_at DESC NULLS LAST, steamid ASC",
+                            ),
+                            job_config=bigquery.QueryJobConfig(query_parameters=params),
+                            location=location,
                         ).result()
                         steamids = [str(r["steamid"]) for r in rows]
 

@@ -9,27 +9,41 @@ from unittest.mock import MagicMock
 
 import pyarrow.parquet as pq
 
-from steam_scraper.bq import check_no_partition_expiration, load_parquet, record_run, table_to_parquet_buffer
+from steam_scraper.bq import (
+    check_no_partition_expiration,
+    load_rows_parquet,
+    record_run,
+    rows_to_arrow_table,
+    table_to_parquet_buffer,
+)
 from steam_scraper.http_client import SteamApiError, SteamHttpClient, redact_secrets
-from steam_scraper.sync_applist import apps_to_arrow_table, fetch_apps
-from steam_scraper.sync_details import details_to_arrow_table, fetch_details_batch, parse_store_item
-from steam_scraper.sync_friends import fetch_friend_list, friend_states_to_arrow_table
-from steam_scraper.sync_owned_games import fetch_owned_games, observations_to_tables as owned_to_tables
-from steam_scraper.sync_players import missing_player_row, parse_player_summary, players_to_arrow_table
+from steam_scraper.sync_applist import APPS_STAGING_BQ_SCHEMA, fetch_apps
+from steam_scraper.sync_details import DETAILS_STAGING_BQ_SCHEMA, fetch_details_batch, parse_store_item
+from steam_scraper.sync_friends import fetch_friend_list
+from steam_scraper.sync_owned_games import (
+    OWNED_GAMES_SNAPSHOTS_BQ_SCHEMA,
+    OWNED_GAMES_SYNC_LOG_BQ_SCHEMA,
+    fetch_owned_games,
+    observations_to_rows as owned_to_rows,
+)
+from steam_scraper.sync_players import PLAYERS_STAGING_BQ_SCHEMA, missing_player_row, parse_player_summary
 from steam_scraper.sync_reviews import (
     PURCHASE_TYPE_ALL,
+    REVIEW_METRICS_BQ_SCHEMA,
+    REVIEWS_CORE_BQ_SCHEMA,
     dedupe_reviews,
     fetch_review_page,
     parse_review,
-    reviews_to_core_table,
-    reviews_to_metrics_table,
+    stamp_review_rows,
 )
 from steam_scraper.sync_wishlist import (
     ERESULT_ACCESS_DENIED,
     ERESULT_OK,
+    WISHLIST_SNAPSHOTS_BQ_SCHEMA,
+    WISHLIST_SYNC_LOG_BQ_SCHEMA,
     StaircasePacer,
     fetch_wishlist,
-    observations_to_tables as wishlist_to_tables,
+    observations_to_rows as wishlist_to_rows,
 )
 
 NOW = datetime(2026, 12, 31, 12, 0, 0, tzinfo=timezone.utc)
@@ -44,8 +58,8 @@ def _mock_resp(status: int, payload: dict | None = None, headers: dict | None = 
     return r
 
 
-def _roundtrip(tbl):
-    return pq.read_table(table_to_parquet_buffer(tbl))
+def _roundtrip(rows: list[dict], bq_schema):
+    return pq.read_table(table_to_parquet_buffer(rows_to_arrow_table(rows, bq_schema)))
 
 
 class TestHttpAndBqGuardrails(unittest.TestCase):
@@ -81,8 +95,8 @@ class TestHttpAndBqGuardrails(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             check_no_partition_expiration(mock_bq, ["p.d.reviews"])
 
-        tbl = apps_to_arrow_table([{"appid": 10, "name": "CS", "app_type": "game", "last_modified_unix": 0, "price_change_number": 1}], NOW)
-        load_parquet(mock_bq, "p.s.stg", tbl)
+        rows = [{"appid": 10, "name": "CS", "app_type": "game", "last_modified": None, "price_change_number": 1, "synced_at": NOW}]
+        load_rows_parquet(mock_bq, "p.s.stg", rows, APPS_STAGING_BQ_SCHEMA)
         cfg = mock_bq.load_table_from_file.call_args.kwargs["job_config"]
         self.assertTrue(cfg.parquet_options.enable_list_inference)
 
@@ -107,9 +121,9 @@ class TestAppListAndDetails(unittest.TestCase):
             {"response": {"apps": [{"appid": 20, "name": "DoD", "last_modified": 0, "price_change_number": 2}], "have_more_results": False}},
             empty, empty, empty, empty,
         ]
-        apps = fetch_apps(http, max_results=1)
+        apps = fetch_apps(http, max_results=1, synced_at=NOW)
         self.assertEqual([a["appid"] for a in apps], [10, 20])
-        restored = _roundtrip(apps_to_arrow_table(apps, NOW)).to_pylist()
+        restored = _roundtrip(apps, APPS_STAGING_BQ_SCHEMA).to_pylist()
         self.assertIsNotNone(restored[0]["last_modified"])
         self.assertIsNone(restored[1]["last_modified"])
 
@@ -136,7 +150,8 @@ class TestAppListAndDetails(unittest.TestCase):
         http.get_json.return_value = {"response": {"store_items": [{"id": 99, "success": 15, "visible": False}]}}
         batch = fetch_details_batch(http, [99, 88])
         self.assertEqual([(r["appid"], r["fetch_success_code"]) for r in batch], [(99, 15), (88, 0)])
-        self.assertEqual(_roundtrip(details_to_arrow_table([rec1, *batch], NOW)).num_rows, 3)
+        staged = [{**r, "enriched_at": NOW} for r in [rec1, *batch]]
+        self.assertEqual(_roundtrip(staged, DETAILS_STAGING_BQ_SCHEMA).num_rows, 3)
 
 
 class TestReviews(unittest.TestCase):
@@ -158,8 +173,9 @@ class TestReviews(unittest.TestCase):
         r_new = parse_review(10, dict(raw, review="edited", timestamp_updated=200))
         self.assertEqual(dedupe_reviews([r_old, r_new])[0]["review"], "edited")
 
-        core = _roundtrip(reviews_to_core_table(revs, NOW))
-        metrics = _roundtrip(reviews_to_metrics_table(revs, NOW))
+        stamped = stamp_review_rows(revs, NOW)
+        core = _roundtrip(stamped, REVIEWS_CORE_BQ_SCHEMA)
+        metrics = _roundtrip(stamped, REVIEW_METRICS_BQ_SCHEMA)
         self.assertEqual(core.to_pylist()[0]["timestamp_created"], NOW)
         self.assertNotIn("votes_up", core.column_names)
         self.assertIn("votes_up", metrics.column_names)
@@ -173,7 +189,8 @@ class TestPlayersFriendsOwnedAndWishlist(unittest.TestCase):
         self.assertEqual(a["profile_hash"], b["profile_hash"])
         self.assertNotEqual(a["profile_hash"], c["profile_hash"])
 
-        rows = {r["steamid"]: r for r in _roundtrip(players_to_arrow_table([a, missing_player_row("200")], NOW)).to_pylist()}
+        staged = [{**r, "synced_at": NOW} for r in [a, missing_player_row("200")]]
+        rows = {r["steamid"]: r for r in _roundtrip(staged, PLAYERS_STAGING_BQ_SCHEMA).to_pylist()}
         self.assertEqual(rows["100"]["persona_name"], "bad?name")
         self.assertIsNone(rows["100"]["time_created"])
         self.assertIsNone(rows["100"]["last_logoff"])
@@ -185,7 +202,6 @@ class TestPlayersFriendsOwnedAndWishlist(unittest.TestCase):
         self.assertEqual(fetch_friend_list(http, "1"), (False, []))
         with self.assertRaises(SteamApiError):
             fetch_friend_list(http, "1")
-        self.assertEqual(friend_states_to_arrow_table([("50", True), ("50", False)], NOW).num_rows, 1)
 
         http.get_json.side_effect = [
             {"response": {}},
@@ -198,12 +214,12 @@ class TestPlayersFriendsOwnedAndWishlist(unittest.TestCase):
         self.assertFalse(priv["is_public"])
         self.assertTrue(empty_pub["is_public"])
 
-        snap, log = owned_to_tables([(priv, NOW), (pub, NOW)])
-        snap_rows = {r["appid"]: r for r in _roundtrip(snap).to_pylist()}
+        snap, log = owned_to_rows([(priv, NOW), (pub, NOW)])
+        snap_rows = {r["appid"]: r for r in _roundtrip(snap, OWNED_GAMES_SNAPSHOTS_BQ_SCHEMA).to_pylist()}
         self.assertEqual(snap_rows[570]["playtime_forever"], 0)
         self.assertEqual(snap_rows[570]["dt"], date(2026, 12, 31))
         self.assertIsNone(snap_rows[440]["rtime_last_played"])
-        self.assertEqual(_roundtrip(log).num_rows, 2)
+        self.assertEqual(_roundtrip(log, OWNED_GAMES_SYNC_LOG_BQ_SCHEMA).num_rows, 2)
 
     def test_wishlist_eresult_staircase_and_parquet(self):
         session = MagicMock(headers={})
@@ -228,9 +244,9 @@ class TestPlayersFriendsOwnedAndWishlist(unittest.TestCase):
         with self.assertRaises(SteamApiError):
             fetch_wishlist(http, "5")
 
-        snap, log = wishlist_to_tables([(r_items, NOW), (r_empty, NOW), (r_priv, NOW)])
-        self.assertIsNone(_roundtrip(snap).to_pylist()[0]["date_added"])
-        self.assertEqual(_roundtrip(log).num_rows, 3)
+        snap, log = wishlist_to_rows([(r_items, NOW), (r_empty, NOW), (r_priv, NOW)])
+        self.assertIsNone(_roundtrip(snap, WISHLIST_SNAPSHOTS_BQ_SCHEMA).to_pylist()[0]["date_added"])
+        self.assertEqual(_roundtrip(log, WISHLIST_SYNC_LOG_BQ_SCHEMA).num_rows, 3)
 
         pacer = StaircasePacer([3.0, 2.0, 1.0], step_seconds=600.0, start_clock=0.0)
         self.assertEqual(pacer.record_success(600.0), (True, 3.0, 2.0))

@@ -11,18 +11,19 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-import pyarrow as pa
 from google.cloud import bigquery
 
 from .bq import (
-    NUM_STEAMID_BUCKETS,
     bq_env,
     bucket_filter,
+    bucket_range_partitioning,
     compute_steamid_bucket,
     ensure_datasets,
     ensure_pipeline_runs,
     ensure_player_sync_state,
-    load_parquet,
+    ensure_table,
+    load_rows_parquet,
+    load_sql,
     record_run,
     safe_record_failed_run,
     unix_to_utc,
@@ -35,21 +36,27 @@ FRIENDS_URL = "https://api.steampowered.com/ISteamUser/GetFriendList/v1/"
 SUMMARIES_URL = "https://api.steampowered.com/ISteamUser/GetPlayerSummaries/v2/"
 OWNED_GAMES_URL = "https://api.steampowered.com/IPlayerService/GetOwnedGames/v1/"
 
-_EDGES_SCHEMA = pa.schema([
-    pa.field("steamid", pa.string(), nullable=False),
-    pa.field("steamid_bucket", pa.int64(), nullable=False),
-    pa.field("friend_steamid", pa.string(), nullable=False),
-    pa.field("relationship", pa.string(), nullable=False),
-    pa.field("friend_since", pa.timestamp("us", tz="UTC"), nullable=True),
-    pa.field("synced_at", pa.timestamp("us", tz="UTC"), nullable=False),
-])
+PLAYER_FRIENDS_BQ_SCHEMA = [
+    bigquery.SchemaField("steamid", "STRING", mode="REQUIRED"),
+    bigquery.SchemaField("steamid_bucket", "INT64", mode="REQUIRED"),
+    bigquery.SchemaField("friend_steamid", "STRING", mode="REQUIRED"),
+    bigquery.SchemaField("relationship", "STRING", mode="REQUIRED"),
+    bigquery.SchemaField("friend_since", "TIMESTAMP", mode="NULLABLE"),
+    bigquery.SchemaField("first_seen_at", "TIMESTAMP", mode="REQUIRED"),
+    bigquery.SchemaField("last_synced_at", "TIMESTAMP", mode="REQUIRED"),
+]
 
-_STATE_SCHEMA = pa.schema([
-    pa.field("steamid", pa.string(), nullable=False),
-    pa.field("steamid_bucket", pa.int64(), nullable=False),
-    pa.field("friends_public", pa.bool_(), nullable=False),
-    pa.field("synced_at", pa.timestamp("us", tz="UTC"), nullable=False),
-])
+PLAYER_FRIENDS_STAGING_BQ_SCHEMA = [
+    *PLAYER_FRIENDS_BQ_SCHEMA[:-2],
+    bigquery.SchemaField("synced_at", "TIMESTAMP", mode="REQUIRED"),
+]
+
+PLAYER_FRIENDS_STATE_STAGING_BQ_SCHEMA = [
+    bigquery.SchemaField("steamid", "STRING", mode="REQUIRED"),
+    bigquery.SchemaField("steamid_bucket", "INT64", mode="REQUIRED"),
+    bigquery.SchemaField("friends_public", "BOOL", mode="REQUIRED"),
+    bigquery.SchemaField("synced_at", "TIMESTAMP", mode="REQUIRED"),
+]
 
 
 def fetch_friend_list(http: SteamHttpClient, steamid: str) -> tuple[bool, list[dict]]:
@@ -64,44 +71,18 @@ def fetch_friend_list(http: SteamHttpClient, steamid: str) -> tuple[bool, list[d
     friendslist = payload.get("friendslist")
     if not isinstance(friendslist, dict):
         return False, []
+    bkt = compute_steamid_bucket(sid)
     edges = [
         {
             "steamid": sid,
+            "steamid_bucket": bkt,
             "friend_steamid": str(f["steamid"]).strip(),
             "relationship": str(f.get("relationship") or "friend").strip(),
-            "friend_since_unix": int(f["friend_since"]) if f.get("friend_since") and int(f["friend_since"]) > 0 else None,
+            "friend_since": unix_to_utc(int(f["friend_since"])) if f.get("friend_since") and int(f["friend_since"]) > 0 else None,
         }
         for f in (friendslist.get("friends") or [])
     ]
     return True, edges
-
-
-def friends_to_arrow_table(edges: list[dict], synced_at: datetime) -> pa.Table:
-    deduped = list({(e["steamid"], e["friend_steamid"]): e for e in edges}.values())
-    return pa.table(
-        {
-            "steamid": [e["steamid"] for e in deduped],
-            "steamid_bucket": [compute_steamid_bucket(e["steamid"]) for e in deduped],
-            "friend_steamid": [e["friend_steamid"] for e in deduped],
-            "relationship": [e["relationship"] for e in deduped],
-            "friend_since": [unix_to_utc(e["friend_since_unix"]) for e in deduped],
-            "synced_at": [synced_at] * len(deduped),
-        },
-        schema=_EDGES_SCHEMA,
-    )
-
-
-def friend_states_to_arrow_table(results: list[tuple[str, bool]], synced_at: datetime) -> pa.Table:
-    deduped = list({sid: pub for sid, pub in results}.items())
-    return pa.table(
-        {
-            "steamid": [sid for sid, _ in deduped],
-            "steamid_bucket": [compute_steamid_bucket(sid) for sid, _ in deduped],
-            "friends_public": [pub for _, pub in deduped],
-            "synced_at": [synced_at] * len(deduped),
-        },
-        schema=_STATE_SCHEMA,
-    )
 
 
 def run_friends_sync(
@@ -137,17 +118,15 @@ def run_friends_sync(
 
     bq = bigquery.Client(project=project, location=location)
     ensure_datasets(bq, project, dataset, staging, location)
-    ensure_pipeline_runs(bq, ds_id, location)
+    ensure_pipeline_runs(bq, ds_id)
     ensure_player_sync_state(bq, ds_id, location)
-    bq.query(f"""
-    CREATE TABLE IF NOT EXISTS `{friends_tbl}` (
-        steamid STRING NOT NULL, steamid_bucket INT64 NOT NULL,
-        friend_steamid STRING NOT NULL, relationship STRING NOT NULL,
-        friend_since TIMESTAMP, first_seen_at TIMESTAMP NOT NULL, last_synced_at TIMESTAMP NOT NULL
+    ensure_table(
+        bq,
+        friends_tbl,
+        PLAYER_FRIENDS_BQ_SCHEMA,
+        range_partitioning=bucket_range_partitioning(),
+        clustering_fields=["steamid", "friend_steamid"],
     )
-    PARTITION BY RANGE_BUCKET(steamid_bucket, GENERATE_ARRAY(0, {NUM_STEAMID_BUCKETS}, 1))
-    CLUSTER BY steamid, friend_steamid
-    """, location=location).result()
 
     run_id = uuid.uuid4().hex[:12]
     started_at = datetime.now(timezone.utc)
@@ -177,28 +156,26 @@ def run_friends_sync(
         try:
             now_ts = datetime.now(timezone.utc)
             if buf_edges:
-                edge_buckets = sorted({compute_steamid_bucket(e["steamid"]) for e in buf_edges})
-                load_parquet(bq, edges_stg, friends_to_arrow_table(buf_edges, now_ts), location=location)
-                e_job = bq.query(f"""
-                MERGE `{friends_tbl}` T USING `{edges_stg}` S
-                ON T.steamid_bucket = S.steamid_bucket AND T.steamid = S.steamid
-                   AND T.friend_steamid = S.friend_steamid{bucket_filter("T", edge_buckets)}
-                WHEN MATCHED THEN UPDATE SET relationship = S.relationship,
-                    friend_since = COALESCE(S.friend_since, T.friend_since), last_synced_at = S.synced_at
-                WHEN NOT MATCHED THEN INSERT (steamid, steamid_bucket, friend_steamid, relationship, friend_since, first_seen_at, last_synced_at)
-                    VALUES (S.steamid, S.steamid_bucket, S.friend_steamid, S.relationship, S.friend_since, S.synced_at, S.synced_at)
-                """, location=location)
+                edge_buckets = sorted({e["steamid_bucket"] for e in buf_edges})
+                deduped_edges = [{**e, "synced_at": now_ts} for e in {(e["steamid"], e["friend_steamid"]): e for e in buf_edges}.values()]
+                load_rows_parquet(bq, edges_stg, deduped_edges, PLAYER_FRIENDS_STAGING_BQ_SCHEMA, location=location)
+                e_job = bq.query(
+                    load_sql("friends_merge.sql", friends_tbl=friends_tbl, staging_tbl=edges_stg, bucket_filter=bucket_filter("T", edge_buckets)),
+                    location=location,
+                )
                 e_job.result()
                 edges_merged += int(e_job.num_dml_affected_rows or 0)
 
             st_buckets = sorted({compute_steamid_bucket(sid) for sid, _ in buf_states})
-            load_parquet(bq, state_stg, friend_states_to_arrow_table(buf_states, now_ts), location=location)
-            s_job = bq.query(f"""
-            MERGE `{state_tbl}` T USING `{state_stg}` S
-            ON T.steamid_bucket = S.steamid_bucket AND T.steamid = S.steamid{bucket_filter("T", st_buckets)}
-            WHEN MATCHED THEN UPDATE SET friends_public = S.friends_public,
-                friends_synced_at = S.synced_at, updated_at = S.synced_at
-            """, location=location)
+            deduped_states = [
+                {"steamid": sid, "steamid_bucket": compute_steamid_bucket(sid), "friends_public": pub, "synced_at": now_ts}
+                for sid, pub in {sid: pub for sid, pub in buf_states}.items()
+            ]
+            load_rows_parquet(bq, state_stg, deduped_states, PLAYER_FRIENDS_STATE_STAGING_BQ_SCHEMA, location=location)
+            s_job = bq.query(
+                load_sql("friends_state_merge.sql", state_tbl=state_tbl, staging_tbl=state_stg, bucket_filter=bucket_filter("T", st_buckets)),
+                location=location,
+            )
             s_job.result()
             state_updated += int(s_job.num_dml_affected_rows or 0)
             logger.info("Flushed %d players (%d edges) across %d bucket(s)", len(buf_states), len(buf_edges), len(st_buckets))
@@ -235,7 +212,12 @@ def run_friends_sync(
                         clauses.append("last_review_at >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL @active_days DAY)")
                         params.append(bigquery.ScalarQueryParameter("active_days", "INT64", active_days))
                     rows = bq.query(
-                        f"SELECT steamid FROM `{state_tbl}` WHERE {' AND '.join(clauses)} ORDER BY steamid_bucket ASC, last_review_at DESC NULLS LAST, steamid ASC LIMIT @limit",
+                        load_sql(
+                            "steamid_candidates.sql",
+                            state_tbl=state_tbl,
+                            where_clause=" AND ".join(clauses),
+                            order_sql="steamid_bucket ASC, last_review_at DESC NULLS LAST, steamid ASC",
+                        ),
                         job_config=bigquery.QueryJobConfig(query_parameters=params),
                         location=location,
                     ).result()

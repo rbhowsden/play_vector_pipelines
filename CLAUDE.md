@@ -6,8 +6,8 @@ Simplicity above all. These are straightforward API → Parquet → BigQuery loa
 - **Flat package layout** (`<platform>/<pkg>/`, no `src/` nesting, no per-script `run_*.py` wrappers).
 - **Shared per platform (at most 2 tiny files):**
   - `http_client.py` — retries on transient 5xx/429, polite pacing, secret redaction.
-  - `bq.py` — env defaults, free Parquet loader (`enable_list_inference=True`), `CREATE TABLE IF NOT EXISTS` / partition-expiration guard, and `pipeline_runs` audit helper.
-- **1 self-contained file per sync** (`sync_applist.py`, `sync_details.py`, `sync_reviews.py`, etc.): fetch → Parquet → BigQuery SQL in one linear file.
+  - `bq.py` — env defaults, free Parquet loader (`enable_list_inference=True`), `ensure_table` / `load_sql` helpers, partition-expiration guard, and `pipeline_runs` audit helper.
+- **1 self-contained file per sync** (`sync_applist.py`, `sync_details.py`, `sync_reviews.py`, etc.): fetch → Parquet → BigQuery in one linear file, with multi-line SQL in `sql/*.sql`.
 - **No wrapper classes or split layers** (`*Client`, `BigQuery*Store`, `Settings`/`Config` dataclasses, `*Record`/`*Stats` dataclasses). Plain functions, dicts/tuples, and direct `bq.query(...)` are enough.
 - **Size gate:** If a new Tier 1 API → BQ sync exceeds ~200 lines or 1 file, stop and justify why before writing code.
 
@@ -24,7 +24,8 @@ Simplicity above all. These are straightforward API → Parquet → BigQuery loa
 ## 4. BigQuery Rules
 - **Clean names:** Production tables in `play-vector.<platform>` (no redundant platform prefix or `_raw` suffix); ephemeral staging tables in `play-vector.<platform>_staging`.
 - **Free Parquet loads only:** Always use `load_table_from_file(..., SourceFormat.PARQUET)` with `enable_list_inference=True` — never paid streaming inserts. Let Parquet `WRITE_TRUNCATE` define staging schemas.
-- **DDL in SQL:** Keep table bootstrap concise with `CREATE TABLE IF NOT EXISTS` SQL DDL instead of duplicating `bigquery.SchemaField` lists.
+- **Formal BQ schemas at the top of each sync file:** Define table schemas once with `bigquery.SchemaField(...)` lists at module level and create tables via `bq.create_table(..., exists_ok=True)` (`ensure_table` in `bq.py`). Never duplicate `pa.schema(...)` or write per-sync `*_to_arrow_table()` functions — use `load_rows_parquet()` / `rows_to_arrow_table()` in `bq.py`, which derive the PyArrow schema directly from the BigQuery schema.
+- **SQL in `sql/*.sql` files:** Put multi-line `INSERT`, `MERGE`, and `SELECT` queries in `<pkg>/sql/*.sql` and load them via `load_sql(...)` so they get real SQL syntax highlighting and can be copy-pasted straight into BigQuery Console.
 - **Native timestamps:** Store native `TIMESTAMP` / `DATE` columns (no duplicate `*_unix` shadow columns unless an existing table already has one).
 - **Keep real operational guardrails:** Secret redaction in logs/`pipeline_runs.error_message`, inner `try/except` around `FAILED` run logging, stalled-cursor guards on pagination, partition-expiration checks on historical append tables, and `Ctrl+C` flush without double-flushing on error.
 

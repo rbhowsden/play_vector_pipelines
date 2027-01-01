@@ -1,4 +1,4 @@
-"""Shared BigQuery helpers: env config, Parquet loads, pipeline_runs log, and bucket utilities."""
+"""Shared BigQuery helpers: env config, schemas, SQL loader, Parquet loads, and audit log."""
 
 from __future__ import annotations
 
@@ -21,18 +21,73 @@ NUM_STEAMID_BUCKETS = 1000
 MIN_VALID_UNIX_TS = 946_684_800  # 2000-01-01T00:00:00Z
 MAX_VALID_UNIX_TS = 4_102_444_800  # 2100-01-01T00:00:00Z
 
-_RUNS_ARROW_SCHEMA = pa.schema([
-    pa.field("run_id", pa.string(), nullable=False),
-    pa.field("pipeline_name", pa.string(), nullable=False),
-    pa.field("sync_mode", pa.string(), nullable=False),
-    pa.field("started_at", pa.timestamp("us", tz="UTC"), nullable=False),
-    pa.field("finished_at", pa.timestamp("us", tz="UTC"), nullable=False),
-    pa.field("status", pa.string(), nullable=False),
-    pa.field("records_fetched", pa.int64(), nullable=False),
-    pa.field("records_inserted", pa.int64(), nullable=False),
-    pa.field("records_updated", pa.int64(), nullable=False),
-    pa.field("error_message", pa.string(), nullable=True),
-])
+_SQL_DIR = Path(__file__).parent / "sql"
+
+PIPELINE_RUNS_BQ_SCHEMA = [
+    bigquery.SchemaField("run_id", "STRING", mode="REQUIRED"),
+    bigquery.SchemaField("pipeline_name", "STRING", mode="REQUIRED"),
+    bigquery.SchemaField("sync_mode", "STRING", mode="REQUIRED"),
+    bigquery.SchemaField("started_at", "TIMESTAMP", mode="REQUIRED"),
+    bigquery.SchemaField("finished_at", "TIMESTAMP", mode="REQUIRED"),
+    bigquery.SchemaField("status", "STRING", mode="REQUIRED"),
+    bigquery.SchemaField("records_fetched", "INT64", mode="REQUIRED"),
+    bigquery.SchemaField("records_inserted", "INT64", mode="REQUIRED"),
+    bigquery.SchemaField("records_updated", "INT64", mode="REQUIRED"),
+    bigquery.SchemaField("error_message", "STRING", mode="NULLABLE"),
+]
+
+PLAYER_SYNC_STATE_BQ_SCHEMA = [
+    bigquery.SchemaField("steamid", "STRING", mode="REQUIRED"),
+    bigquery.SchemaField("steamid_bucket", "INT64", mode="REQUIRED"),
+    bigquery.SchemaField("first_source", "STRING", mode="REQUIRED"),
+    bigquery.SchemaField("sources", "STRING", mode="REPEATED"),
+    bigquery.SchemaField("review_count", "INT64", mode="REQUIRED"),
+    bigquery.SchemaField("last_review_at", "TIMESTAMP", mode="NULLABLE"),
+    bigquery.SchemaField("found_in_api", "BOOL", mode="NULLABLE"),
+    bigquery.SchemaField("is_profile_public", "BOOL", mode="NULLABLE"),
+    bigquery.SchemaField("owned_games_public", "BOOL", mode="NULLABLE"),
+    bigquery.SchemaField("friends_public", "BOOL", mode="NULLABLE"),
+    bigquery.SchemaField("last_played_at", "TIMESTAMP", mode="NULLABLE"),
+    bigquery.SchemaField("summary_synced_at", "TIMESTAMP", mode="NULLABLE"),
+    bigquery.SchemaField("owned_games_synced_at", "TIMESTAMP", mode="NULLABLE"),
+    bigquery.SchemaField("friends_synced_at", "TIMESTAMP", mode="NULLABLE"),
+    bigquery.SchemaField("wishlist_synced_at", "TIMESTAMP", mode="NULLABLE"),
+    bigquery.SchemaField("first_seen_at", "TIMESTAMP", mode="REQUIRED"),
+    bigquery.SchemaField("updated_at", "TIMESTAMP", mode="REQUIRED"),
+]
+
+
+_BQ_TO_PA = {
+    "STRING": pa.string(),
+    "INT64": pa.int64(),
+    "FLOAT64": pa.float64(),
+    "BOOL": pa.bool_(),
+    "TIMESTAMP": pa.timestamp("us", tz="UTC"),
+    "DATE": pa.date32(),
+}
+
+
+def bq_to_arrow_schema(bq_schema: list[bigquery.SchemaField]) -> pa.Schema:
+    """Derive a PyArrow schema directly from BigQuery SchemaFields (single source of truth)."""
+    return pa.schema([
+        pa.field(
+            f.name,
+            pa.list_(_BQ_TO_PA[f.field_type]) if f.mode == "REPEATED" else _BQ_TO_PA[f.field_type],
+            nullable=(f.mode != "REQUIRED"),
+        )
+        for f in bq_schema
+    ])
+
+
+def rows_to_arrow_table(rows: list[dict], bq_schema: list[bigquery.SchemaField]) -> pa.Table:
+    """Convert row dicts to a typed PyArrow table; extra dict keys not in `bq_schema` are ignored."""
+    return pa.Table.from_pylist(rows, schema=bq_to_arrow_schema(bq_schema))
+
+
+def load_sql(name: str, **params: object) -> str:
+    """Read `steam_scraper/sql/<name>` and format `{key}` placeholders."""
+    sql = (_SQL_DIR / name).read_text(encoding="utf-8")
+    return sql.format(**params) if params else sql
 
 
 def bq_env(env_file: Path | str | None = None) -> tuple[str, str, str, str]:
@@ -50,6 +105,32 @@ def ensure_datasets(bq: bigquery.Client, project: str, dataset: str, staging: st
         ds = bigquery.Dataset(f"{project}.{ds_name}")
         ds.location = location
         bq.create_dataset(ds, exists_ok=True)
+
+
+def bucket_range_partitioning() -> bigquery.RangePartitioning:
+    return bigquery.RangePartitioning(
+        field="steamid_bucket",
+        range_=bigquery.PartitionRange(start=0, end=NUM_STEAMID_BUCKETS, interval=1),
+    )
+
+
+def ensure_table(
+    bq: bigquery.Client,
+    table_id: str,
+    schema: list[bigquery.SchemaField],
+    *,
+    time_partitioning: bigquery.TimePartitioning | None = None,
+    range_partitioning: bigquery.RangePartitioning | None = None,
+    clustering_fields: list[str] | None = None,
+) -> None:
+    table = bigquery.Table(table_id, schema=schema)
+    if time_partitioning is not None:
+        table.time_partitioning = time_partitioning
+    if range_partitioning is not None:
+        table.range_partitioning = range_partitioning
+    if clustering_fields is not None:
+        table.clustering_fields = clustering_fields
+    bq.create_table(table, exists_ok=True)
 
 
 def table_to_parquet_buffer(table: pa.Table) -> io.BytesIO:
@@ -77,6 +158,18 @@ def load_parquet(
     bq.load_table_from_file(table_to_parquet_buffer(arrow_table), table_id, job_config=cfg, location=location).result()
 
 
+def load_rows_parquet(
+    bq: bigquery.Client,
+    table_id: str,
+    rows: list[dict],
+    bq_schema: list[bigquery.SchemaField],
+    *,
+    write_disposition: str = "WRITE_TRUNCATE",
+    location: str = "US",
+) -> None:
+    load_parquet(bq, table_id, rows_to_arrow_table(rows, bq_schema), write_disposition=write_disposition, location=location)
+
+
 def check_no_partition_expiration(bq: bigquery.Client, table_ids: list[str]) -> None:
     """Guard against leftover sandbox partition expiration silently deleting historical rows."""
     for table_id in table_ids:
@@ -88,21 +181,8 @@ def check_no_partition_expiration(bq: bigquery.Client, table_ids: list[str]) -> 
             )
 
 
-def ensure_pipeline_runs(bq: bigquery.Client, dataset_id: str, location: str = "US") -> None:
-    bq.query(f"""
-    CREATE TABLE IF NOT EXISTS `{dataset_id}.pipeline_runs` (
-        run_id STRING NOT NULL,
-        pipeline_name STRING NOT NULL,
-        sync_mode STRING NOT NULL,
-        started_at TIMESTAMP NOT NULL,
-        finished_at TIMESTAMP NOT NULL,
-        status STRING NOT NULL,
-        records_fetched INT64 NOT NULL,
-        records_inserted INT64 NOT NULL,
-        records_updated INT64 NOT NULL,
-        error_message STRING
-    )
-    """, location=location).result()
+def ensure_pipeline_runs(bq: bigquery.Client, dataset_id: str) -> None:
+    ensure_table(bq, f"{dataset_id}.pipeline_runs", PIPELINE_RUNS_BQ_SCHEMA)
 
 
 def record_run(
@@ -122,22 +202,19 @@ def record_run(
     location: str = "US",
 ) -> None:
     safe_err = redact_secrets(error_message, secret)[:1000] if error_message else None
-    tbl = pa.table(
-        {
-            "run_id": [run_id],
-            "pipeline_name": [pipeline_name],
-            "sync_mode": [sync_mode],
-            "started_at": [started_at],
-            "finished_at": [datetime.now(timezone.utc)],
-            "status": [status.upper()],
-            "records_fetched": [int(fetched)],
-            "records_inserted": [int(inserted)],
-            "records_updated": [int(updated)],
-            "error_message": [safe_err],
-        },
-        schema=_RUNS_ARROW_SCHEMA,
-    )
-    load_parquet(bq, f"{dataset_id}.pipeline_runs", tbl, write_disposition="WRITE_APPEND", location=location)
+    row = {
+        "run_id": run_id,
+        "pipeline_name": pipeline_name,
+        "sync_mode": sync_mode,
+        "started_at": started_at,
+        "finished_at": datetime.now(timezone.utc),
+        "status": status.upper(),
+        "records_fetched": int(fetched),
+        "records_inserted": int(inserted),
+        "records_updated": int(updated),
+        "error_message": safe_err,
+    }
+    load_rows_parquet(bq, f"{dataset_id}.pipeline_runs", [row], PIPELINE_RUNS_BQ_SCHEMA, write_disposition="WRITE_APPEND", location=location)
 
 
 def safe_record_failed_run(bq: bigquery.Client, dataset_id: str, **kwargs) -> None:
@@ -149,29 +226,13 @@ def safe_record_failed_run(bq: bigquery.Client, dataset_id: str, **kwargs) -> No
 
 
 def ensure_player_sync_state(bq: bigquery.Client, dataset_id: str, location: str = "US") -> None:
-    bq.query(f"""
-    CREATE TABLE IF NOT EXISTS `{dataset_id}.player_sync_state` (
-        steamid STRING NOT NULL,
-        steamid_bucket INT64 NOT NULL,
-        first_source STRING NOT NULL,
-        sources ARRAY<STRING>,
-        review_count INT64 NOT NULL,
-        last_review_at TIMESTAMP,
-        found_in_api BOOL,
-        is_profile_public BOOL,
-        owned_games_public BOOL,
-        friends_public BOOL,
-        last_played_at TIMESTAMP,
-        summary_synced_at TIMESTAMP,
-        owned_games_synced_at TIMESTAMP,
-        friends_synced_at TIMESTAMP,
-        wishlist_synced_at TIMESTAMP,
-        first_seen_at TIMESTAMP NOT NULL,
-        updated_at TIMESTAMP NOT NULL
+    ensure_table(
+        bq,
+        f"{dataset_id}.player_sync_state",
+        PLAYER_SYNC_STATE_BQ_SCHEMA,
+        range_partitioning=bucket_range_partitioning(),
+        clustering_fields=["steamid"],
     )
-    PARTITION BY RANGE_BUCKET(steamid_bucket, GENERATE_ARRAY(0, {NUM_STEAMID_BUCKETS}, 1))
-    CLUSTER BY steamid
-    """, location=location).result()
     bq.query(
         f"ALTER TABLE `{dataset_id}.player_sync_state` ADD COLUMN IF NOT EXISTS wishlist_synced_at TIMESTAMP",
         location=location,

@@ -10,14 +10,15 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-import pyarrow as pa
 from google.cloud import bigquery
 
 from .bq import (
     bq_env,
     ensure_datasets,
     ensure_pipeline_runs,
-    load_parquet,
+    ensure_table,
+    load_rows_parquet,
+    load_sql,
     record_run,
     safe_record_failed_run,
 )
@@ -34,17 +35,33 @@ TYPES = [
     ("hardware", "include_hardware"),
 ]
 
-_STAGING_SCHEMA = pa.schema([
-    pa.field("appid", pa.int64(), nullable=False),
-    pa.field("name", pa.string(), nullable=True),
-    pa.field("app_type", pa.string(), nullable=False),
-    pa.field("last_modified", pa.timestamp("us", tz="UTC"), nullable=True),
-    pa.field("price_change_number", pa.int64(), nullable=False),
-    pa.field("synced_at", pa.timestamp("us", tz="UTC"), nullable=False),
-])
+APPS_BQ_SCHEMA = [
+    bigquery.SchemaField("appid", "INT64", mode="REQUIRED"),
+    bigquery.SchemaField("name", "STRING", mode="NULLABLE"),
+    bigquery.SchemaField("app_type", "STRING", mode="REQUIRED"),
+    bigquery.SchemaField("last_modified", "TIMESTAMP", mode="NULLABLE"),
+    bigquery.SchemaField("price_change_number", "INT64", mode="REQUIRED"),
+    bigquery.SchemaField("first_seen_at", "TIMESTAMP", mode="REQUIRED"),
+    bigquery.SchemaField("updated_at", "TIMESTAMP", mode="REQUIRED"),
+    bigquery.SchemaField("needs_detail_refresh", "BOOL", mode="REQUIRED"),
+]
+
+APPS_HISTORY_BQ_SCHEMA = [
+    bigquery.SchemaField("observed_dt", "DATE", mode="REQUIRED"),
+    bigquery.SchemaField("appid", "INT64", mode="REQUIRED"),
+    bigquery.SchemaField("change_type", "STRING", mode="REQUIRED"),
+    bigquery.SchemaField("old_value", "STRING", mode="NULLABLE"),
+    bigquery.SchemaField("new_value", "STRING", mode="NULLABLE"),
+]
+
+APPS_STAGING_BQ_SCHEMA = [
+    *APPS_BQ_SCHEMA[:5],
+    bigquery.SchemaField("synced_at", "TIMESTAMP", mode="REQUIRED"),
+]
 
 
-def fetch_apps(http: SteamHttpClient, *, max_results: int = 50000) -> list[dict]:
+def fetch_apps(http: SteamHttpClient, *, max_results: int = 50000, synced_at: datetime | None = None) -> list[dict]:
+    ts = synced_at or datetime.now(timezone.utc)
     by_appid: dict[int, dict] = {}
     for app_type, flag in TYPES:
         last_appid = None
@@ -59,12 +76,14 @@ def fetch_apps(http: SteamHttpClient, *, max_results: int = 50000) -> list[dict]
             page += 1
             for item in batch:
                 appid = int(item["appid"])
+                lm = int(item.get("last_modified") or 0)
                 by_appid[appid] = {
                     "appid": appid,
                     "name": str(item.get("name") or ""),
                     "app_type": app_type,
-                    "last_modified_unix": int(item.get("last_modified") or 0),
+                    "last_modified": datetime.fromtimestamp(lm, tz=timezone.utc) if lm > 0 else None,
                     "price_change_number": int(item.get("price_change_number") or 0),
+                    "synced_at": ts,
                 }
 
             logger.info("GetAppList [%s] page %d: %d apps", app_type, page, len(batch))
@@ -75,23 +94,6 @@ def fetch_apps(http: SteamHttpClient, *, max_results: int = 50000) -> list[dict]
                 raise SteamApiError(f"GetAppList pagination stalled at last_appid={next_last}.")
             last_appid = next_last
     return list(by_appid.values())
-
-
-def apps_to_arrow_table(apps: list[dict], synced_at: datetime) -> pa.Table:
-    return pa.table(
-        {
-            "appid": [a["appid"] for a in apps],
-            "name": [a["name"] for a in apps],
-            "app_type": [a["app_type"] for a in apps],
-            "last_modified": [
-                datetime.fromtimestamp(a["last_modified_unix"], tz=timezone.utc) if a["last_modified_unix"] > 0 else None
-                for a in apps
-            ],
-            "price_change_number": [a["price_change_number"] for a in apps],
-            "synced_at": [synced_at] * len(apps),
-        },
-        schema=_STAGING_SCHEMA,
-    )
 
 
 def run_applist_sync(*, env_file: Path | str | None = None) -> dict[str, int]:
@@ -106,28 +108,15 @@ def run_applist_sync(*, env_file: Path | str | None = None) -> dict[str, int]:
 
     bq = bigquery.Client(project=project, location=location)
     ensure_datasets(bq, project, dataset, staging, location)
-    ensure_pipeline_runs(bq, ds_id, location)
-    bq.query(f"""
-    CREATE TABLE IF NOT EXISTS `{apps_tbl}` (
-        appid INT64 NOT NULL,
-        name STRING,
-        app_type STRING NOT NULL,
-        last_modified TIMESTAMP,
-        price_change_number INT64 NOT NULL,
-        first_seen_at TIMESTAMP NOT NULL,
-        updated_at TIMESTAMP NOT NULL,
-        needs_detail_refresh BOOL NOT NULL
-    ) CLUSTER BY appid
-    """, location=location).result()
-    bq.query(f"""
-    CREATE TABLE IF NOT EXISTS `{history_tbl}` (
-        observed_dt DATE NOT NULL,
-        appid INT64 NOT NULL,
-        change_type STRING NOT NULL,
-        old_value STRING,
-        new_value STRING
-    ) PARTITION BY observed_dt CLUSTER BY appid, change_type
-    """, location=location).result()
+    ensure_pipeline_runs(bq, ds_id)
+    ensure_table(bq, apps_tbl, APPS_BQ_SCHEMA, clustering_fields=["appid"])
+    ensure_table(
+        bq,
+        history_tbl,
+        APPS_HISTORY_BQ_SCHEMA,
+        time_partitioning=bigquery.TimePartitioning(type_=bigquery.TimePartitioningType.DAY, field="observed_dt"),
+        clustering_fields=["appid", "change_type"],
+    )
 
     run_id = uuid.uuid4().hex
     started_at = datetime.now(timezone.utc)
@@ -135,41 +124,22 @@ def run_applist_sync(*, env_file: Path | str | None = None) -> dict[str, int]:
 
     try:
         with SteamHttpClient(api_key, min_interval_seconds=interval) as http:
-            apps = fetch_apps(http)
+            apps = fetch_apps(http, synced_at=started_at)
         assert apps, "Steam GetAppList returned 0 apps"
 
-        load_parquet(bq, staging_tbl, apps_to_arrow_table(apps, started_at), location=location)
+        load_rows_parquet(bq, staging_tbl, apps, APPS_STAGING_BQ_SCHEMA, location=location)
 
-        history_job = bq.query(f"""
-        INSERT INTO `{history_tbl}` (observed_dt, appid, change_type, old_value, new_value)
-        SELECT DATE(S.synced_at), S.appid, c.change_type, c.old_value, c.new_value
-        FROM `{staging_tbl}` S
-        LEFT JOIN `{apps_tbl}` T ON T.appid = S.appid
-        CROSS JOIN UNNEST([
-            STRUCT('new_app' AS change_type, CAST(NULL AS STRING) AS old_value, S.name AS new_value),
-            STRUCT('name', T.name, S.name),
-            STRUCT('app_type', T.app_type, S.app_type),
-            STRUCT('last_modified', FORMAT_TIMESTAMP('%Y-%m-%dT%H:%M:%SZ', T.last_modified), FORMAT_TIMESTAMP('%Y-%m-%dT%H:%M:%SZ', S.last_modified)),
-            STRUCT('price_change_number', CAST(T.price_change_number AS STRING), CAST(S.price_change_number AS STRING))
-        ]) c
-        WHERE (T.appid IS NULL AND c.change_type = 'new_app')
-           OR (T.appid IS NOT NULL AND c.change_type != 'new_app' AND c.old_value IS DISTINCT FROM c.new_value)
-        """, location=location)
+        history_job = bq.query(
+            load_sql("applist_history.sql", history_tbl=history_tbl, staging_tbl=staging_tbl, apps_tbl=apps_tbl),
+            location=location,
+        )
         history_job.result()
         history_inserted = int(history_job.num_dml_affected_rows or 0)
 
-        merge_job = bq.query(f"""
-        MERGE `{apps_tbl}` T USING `{staging_tbl}` S ON T.appid = S.appid
-        WHEN MATCHED AND (
-            T.name IS DISTINCT FROM S.name OR T.app_type IS DISTINCT FROM S.app_type
-            OR T.last_modified IS DISTINCT FROM S.last_modified OR T.price_change_number IS DISTINCT FROM S.price_change_number
-        ) THEN UPDATE SET
-            name = S.name, app_type = S.app_type, last_modified = S.last_modified,
-            price_change_number = S.price_change_number, updated_at = S.synced_at, needs_detail_refresh = TRUE
-        WHEN NOT MATCHED THEN INSERT
-            (appid, name, app_type, last_modified, price_change_number, first_seen_at, updated_at, needs_detail_refresh)
-            VALUES (S.appid, S.name, S.app_type, S.last_modified, S.price_change_number, S.synced_at, S.synced_at, TRUE)
-        """, location=location)
+        merge_job = bq.query(
+            load_sql("applist_merge.sql", apps_tbl=apps_tbl, staging_tbl=staging_tbl),
+            location=location,
+        )
         merge_job.result()
 
         inserted = int(merge_job.dml_stats.inserted_row_count or 0)

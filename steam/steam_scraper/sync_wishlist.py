@@ -13,7 +13,6 @@ from collections.abc import Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 
-import pyarrow as pa
 from google.cloud import bigquery
 
 from .bq import (
@@ -24,8 +23,11 @@ from .bq import (
     ensure_datasets,
     ensure_pipeline_runs,
     ensure_player_sync_state,
-    load_parquet,
+    ensure_table,
+    load_rows_parquet,
+    load_sql,
     record_run,
+    rows_to_arrow_table,
     safe_record_failed_run,
     table_to_parquet_buffer,
     unix_to_utc,
@@ -44,26 +46,25 @@ ERESULT_RATE_LIMIT = 84
 DEFAULT_STAIRCASE = (3.0, 2.5, 2.0, 1.75, 1.5, 1.25, 1.0, 0.75, 0.5, 0.35, 0.25)
 DEFAULT_COOLDOWN = (300.0, 600.0, 1200.0, 2400.0, 3600.0)
 
-_SNAPSHOTS_SCHEMA = pa.schema([
-    pa.field("dt", pa.date32(), nullable=False),
-    pa.field("snapshot_at", pa.timestamp("us", tz="UTC"), nullable=False),
-    pa.field("steamid", pa.string(), nullable=False),
-    pa.field("steamid_bucket", pa.int64(), nullable=False),
-    pa.field("appid", pa.int64(), nullable=False),
-    pa.field("priority", pa.int64(), nullable=False),
-    pa.field("date_added", pa.timestamp("us", tz="UTC"), nullable=True),
-])
+WISHLIST_SNAPSHOTS_BQ_SCHEMA = [
+    bigquery.SchemaField("dt", "DATE", mode="REQUIRED"),
+    bigquery.SchemaField("snapshot_at", "TIMESTAMP", mode="REQUIRED"),
+    bigquery.SchemaField("steamid", "STRING", mode="REQUIRED"),
+    bigquery.SchemaField("steamid_bucket", "INT64", mode="REQUIRED"),
+    bigquery.SchemaField("appid", "INT64", mode="REQUIRED"),
+    bigquery.SchemaField("priority", "INT64", mode="REQUIRED"),
+    bigquery.SchemaField("date_added", "TIMESTAMP", mode="NULLABLE"),
+]
 
-_SYNC_LOG_SCHEMA = pa.schema([
-    pa.field("dt", pa.date32(), nullable=False),
-    pa.field("snapshot_at", pa.timestamp("us", tz="UTC"), nullable=False),
-    pa.field("steamid", pa.string(), nullable=False),
-    pa.field("steamid_bucket", pa.int64(), nullable=False),
-    pa.field("is_public", pa.bool_(), nullable=False),
-    pa.field("eresult", pa.int64(), nullable=False),
-    pa.field("item_count", pa.int64(), nullable=False),
-])
-
+WISHLIST_SYNC_LOG_BQ_SCHEMA = [
+    bigquery.SchemaField("dt", "DATE", mode="REQUIRED"),
+    bigquery.SchemaField("snapshot_at", "TIMESTAMP", mode="REQUIRED"),
+    bigquery.SchemaField("steamid", "STRING", mode="REQUIRED"),
+    bigquery.SchemaField("steamid_bucket", "INT64", mode="REQUIRED"),
+    bigquery.SchemaField("is_public", "BOOL", mode="REQUIRED"),
+    bigquery.SchemaField("eresult", "INT64", mode="REQUIRED"),
+    bigquery.SchemaField("item_count", "INT64", mode="REQUIRED"),
+]
 
 class StaircasePacer:
     """Speeds up rung-by-rung while clean; locks into safe cruise interval on first 429/403."""
@@ -123,7 +124,7 @@ def fetch_wishlist(http: SteamHttpClient, steamid: str) -> dict:
                 "steamid": sid,
                 "appid": int(it["appid"]),
                 "priority": int(it.get("priority") or 0),
-                "date_added_unix": int(it["date_added"]) if it.get("date_added") and int(it["date_added"]) > 0 else None,
+                "date_added": unix_to_utc(int(it["date_added"])) if it.get("date_added") else None,
             }
             for it in (raw_items or [])
         ]
@@ -132,42 +133,25 @@ def fetch_wishlist(http: SteamHttpClient, steamid: str) -> dict:
     raise SteamApiError(f"Ambiguous GetWishlist response for {sid}: X-eresult={eresult!r}")
 
 
-def observations_to_tables(observations: list[tuple[dict, datetime]]) -> tuple[pa.Table, pa.Table]:
+def observations_to_rows(observations: list[tuple[dict, datetime]]) -> tuple[list[dict], list[dict]]:
     deduped = list({obs[0]["steamid"]: obs for obs in observations}.values())
-
-    snap_rows: list[tuple[datetime, int, dict]] = []
+    snap_rows: list[dict] = []
+    log_rows: list[dict] = []
     for res, snap_at in deduped:
-        if not res["is_public"] or not res["items"]:
-            continue
         bkt = compute_steamid_bucket(res["steamid"])
-        for it in {x["appid"]: x for x in res["items"]}.values():
-            snap_rows.append((snap_at, bkt, it))
-
-    snap_tbl = pa.table(
-        {
-            "dt": [s.date() for s, _, _ in snap_rows],
-            "snapshot_at": [s for s, _, _ in snap_rows],
-            "steamid": [it["steamid"] for _, _, it in snap_rows],
-            "steamid_bucket": [b for _, b, _ in snap_rows],
-            "appid": [it["appid"] for _, _, it in snap_rows],
-            "priority": [it["priority"] for _, _, it in snap_rows],
-            "date_added": [unix_to_utc(it["date_added_unix"]) for _, _, it in snap_rows],
-        },
-        schema=_SNAPSHOTS_SCHEMA,
-    )
-    log_tbl = pa.table(
-        {
-            "dt": [snap.date() for _, snap in deduped],
-            "snapshot_at": [snap for _, snap in deduped],
-            "steamid": [res["steamid"] for res, _ in deduped],
-            "steamid_bucket": [compute_steamid_bucket(res["steamid"]) for res, _ in deduped],
-            "is_public": [res["is_public"] for res, _ in deduped],
-            "eresult": [res["eresult"] for res, _ in deduped],
-            "item_count": [res["item_count"] for res, _ in deduped],
-        },
-        schema=_SYNC_LOG_SCHEMA,
-    )
-    return snap_tbl, log_tbl
+        log_rows.append({
+            "dt": snap_at.date(),
+            "snapshot_at": snap_at,
+            "steamid": res["steamid"],
+            "steamid_bucket": bkt,
+            "is_public": res["is_public"],
+            "eresult": res["eresult"],
+            "item_count": res["item_count"],
+        })
+        if res["is_public"] and res["items"]:
+            for it in {x["appid"]: x for x in res["items"]}.values():
+                snap_rows.append({**it, "dt": snap_at.date(), "snapshot_at": snap_at, "steamid_bucket": bkt})
+    return snap_rows, log_rows
 
 
 def _profile_clauses(profile_filter: str) -> list[str]:
@@ -182,18 +166,20 @@ def _profile_clauses(profile_filter: str) -> list[str]:
 
 def _ensure_tables(bq: bigquery.Client, ds_id: str, location: str) -> None:
     ensure_player_sync_state(bq, ds_id, location)
-    bq.query(f"""
-    CREATE TABLE IF NOT EXISTS `{ds_id}.player_wishlists_snapshots` (
-        dt DATE NOT NULL, snapshot_at TIMESTAMP NOT NULL, steamid STRING NOT NULL,
-        steamid_bucket INT64 NOT NULL, appid INT64 NOT NULL, priority INT64 NOT NULL, date_added TIMESTAMP
-    ) PARTITION BY dt CLUSTER BY steamid, appid
-    """, location=location).result()
-    bq.query(f"""
-    CREATE TABLE IF NOT EXISTS `{ds_id}.player_wishlists_sync_log` (
-        dt DATE NOT NULL, snapshot_at TIMESTAMP NOT NULL, steamid STRING NOT NULL,
-        steamid_bucket INT64 NOT NULL, is_public BOOL NOT NULL, eresult INT64 NOT NULL, item_count INT64 NOT NULL
-    ) PARTITION BY dt CLUSTER BY steamid
-    """, location=location).result()
+    ensure_table(
+        bq,
+        f"{ds_id}.player_wishlists_snapshots",
+        WISHLIST_SNAPSHOTS_BQ_SCHEMA,
+        time_partitioning=bigquery.TimePartitioning(type_=bigquery.TimePartitioningType.DAY, field="dt"),
+        clustering_fields=["steamid", "appid"],
+    )
+    ensure_table(
+        bq,
+        f"{ds_id}.player_wishlists_sync_log",
+        WISHLIST_SYNC_LOG_BQ_SCHEMA,
+        time_partitioning=bigquery.TimePartitioning(type_=bigquery.TimePartitioningType.DAY, field="dt"),
+        clustering_fields=["steamid"],
+    )
     check_no_partition_expiration(bq, [f"{ds_id}.player_wishlists_snapshots", f"{ds_id}.player_wishlists_sync_log"])
 
 
@@ -232,7 +218,7 @@ def run_wishlist_sync(
 
     bq = bigquery.Client(project=project, location=location)
     ensure_datasets(bq, project, dataset, staging, location)
-    ensure_pipeline_runs(bq, ds_id, location)
+    ensure_pipeline_runs(bq, ds_id)
     _ensure_tables(bq, ds_id, location)
 
     run_id = uuid.uuid4().hex[:12]
@@ -268,12 +254,12 @@ def run_wishlist_sync(
             return
         try:
             buckets = sorted({compute_steamid_bucket(res["steamid"]) for res, _ in buf})
-            snap_tbl, log_arrow = observations_to_tables(buf)
-            if snap_tbl.num_rows > 0:
-                load_parquet(bq, snaps_tbl, snap_tbl, write_disposition="WRITE_APPEND", location=location)
-                items_appended += snap_tbl.num_rows
+            snap_rows, log_rows = observations_to_rows(buf)
+            if snap_rows:
+                load_rows_parquet(bq, snaps_tbl, snap_rows, WISHLIST_SNAPSHOTS_BQ_SCHEMA, write_disposition="WRITE_APPEND", location=location)
+                items_appended += len(snap_rows)
 
-            log_bytes = table_to_parquet_buffer(log_arrow).getvalue()
+            log_bytes = table_to_parquet_buffer(rows_to_arrow_table(log_rows, WISHLIST_SYNC_LOG_BQ_SCHEMA)).getvalue()
             for target_tbl, disp in ((log_tbl, "WRITE_APPEND"), (state_stg, "WRITE_TRUNCATE")):
                 bq.load_table_from_file(
                     io.BytesIO(log_bytes), target_tbl,
@@ -281,22 +267,10 @@ def run_wishlist_sync(
                     location=location,
                 ).result()
 
-            m_job = bq.query(f"""
-            MERGE `{state_tbl}` T USING `{state_stg}` S
-            ON T.steamid_bucket = S.steamid_bucket AND T.steamid = S.steamid{bucket_filter("T", buckets)}
-            WHEN MATCHED THEN UPDATE SET
-                found_in_api = IF(S.is_public, TRUE, T.found_in_api),
-                is_profile_public = IF(S.is_public, TRUE, T.is_profile_public),
-                owned_games_public = S.is_public, wishlist_synced_at = S.snapshot_at, updated_at = S.snapshot_at
-            WHEN NOT MATCHED THEN INSERT (
-                steamid, steamid_bucket, first_source, sources, review_count, found_in_api,
-                is_profile_public, owned_games_public, wishlist_synced_at, first_seen_at, updated_at
-            ) VALUES (
-                S.steamid, S.steamid_bucket, 'direct', ['direct'], 0,
-                IF(S.is_public, TRUE, NULL), IF(S.is_public, TRUE, NULL),
-                S.is_public, S.snapshot_at, S.snapshot_at, S.snapshot_at
+            m_job = bq.query(
+                load_sql("wishlist_state_merge.sql", state_tbl=state_tbl, staging_tbl=state_stg, bucket_filter=bucket_filter("T", buckets)),
+                location=location,
             )
-            """, location=location)
             m_job.result()
             state_updated += int(m_job.num_dml_affected_rows or 0)
             logger.info("Flushed %d players (+%d wishlist items) across %d bucket(s) | phase=%s interval=%.2fs",
@@ -339,8 +313,14 @@ def run_wishlist_sync(
                             f"({enroll} OR (owned_games_public = TRUE AND wishlist_synced_at < TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL @stale_days DAY)))",
                         ]
                         rows = bq.query(
-                            f"SELECT steamid FROM `{state_tbl}` WHERE {' AND '.join(clauses)} ORDER BY steamid_bucket ASC, wishlist_synced_at ASC NULLS FIRST, last_review_at DESC NULLS LAST, steamid ASC LIMIT @limit",
-                            job_config=bigquery.QueryJobConfig(query_parameters=params), location=location,
+                            load_sql(
+                                "steamid_candidates.sql",
+                                state_tbl=state_tbl,
+                                where_clause=" AND ".join(clauses),
+                                order_sql="steamid_bucket ASC, wishlist_synced_at ASC NULLS FIRST, last_review_at DESC NULLS LAST, steamid ASC",
+                            ),
+                            job_config=bigquery.QueryJobConfig(query_parameters=params),
+                            location=location,
                         ).result()
                         steamids = [str(r["steamid"]) for r in rows]
                     else:
@@ -354,8 +334,14 @@ def run_wishlist_sync(
                             clauses.append("last_review_at >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL @active_days DAY)")
                             params.append(bigquery.ScalarQueryParameter("active_days", "INT64", active_days))
                         rows = bq.query(
-                            f"SELECT steamid FROM `{state_tbl}` WHERE {' AND '.join(clauses)} ORDER BY steamid_bucket ASC, last_review_at DESC NULLS LAST, steamid ASC LIMIT @limit",
-                            job_config=bigquery.QueryJobConfig(query_parameters=params), location=location,
+                            load_sql(
+                                "steamid_candidates.sql",
+                                state_tbl=state_tbl,
+                                where_clause=" AND ".join(clauses),
+                                order_sql="steamid_bucket ASC, last_review_at DESC NULLS LAST, steamid ASC",
+                            ),
+                            job_config=bigquery.QueryJobConfig(query_parameters=params),
+                            location=location,
                         ).result()
                         steamids = [str(r["steamid"]) for r in rows]
 

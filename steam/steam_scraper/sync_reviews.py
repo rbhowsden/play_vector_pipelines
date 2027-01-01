@@ -12,7 +12,6 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-import pyarrow as pa
 from google.cloud import bigquery
 
 from .bq import (
@@ -20,7 +19,9 @@ from .bq import (
     check_no_partition_expiration,
     ensure_datasets,
     ensure_pipeline_runs,
-    load_parquet,
+    ensure_table,
+    load_rows_parquet,
+    load_sql,
     record_run,
     safe_record_failed_run,
     sanitize_utf8,
@@ -34,57 +35,56 @@ FILTER_UPDATED = 2
 PURCHASE_TYPE_ALL = 1
 MIN_STEAM_TS = 1_063_324_800  # Sept 2003 (Steam launch); clamp corrupt/zero timestamps
 
-_CORE_SCHEMA = pa.schema([
-    pa.field("recommendationid", pa.string(), nullable=False),
-    pa.field("appid", pa.int64(), nullable=False),
-    pa.field("author_steamid", pa.string(), nullable=False),
-    pa.field("language", pa.string(), nullable=False),
-    pa.field("review", pa.string(), nullable=True),
-    pa.field("voted_up", pa.bool_(), nullable=False),
-    pa.field("timestamp_created", pa.timestamp("us", tz="UTC"), nullable=False),
-    pa.field("timestamp_updated", pa.timestamp("us", tz="UTC"), nullable=False),
-    pa.field("timestamp_updated_unix", pa.int64(), nullable=False),
-    pa.field("playtime_at_review", pa.int64(), nullable=True),
-    pa.field("steam_purchase", pa.bool_(), nullable=False),
-    pa.field("received_for_free", pa.bool_(), nullable=False),
-    pa.field("written_during_early_access", pa.bool_(), nullable=False),
-    pa.field("refunded", pa.bool_(), nullable=False),
-    pa.field("first_scraped_at", pa.timestamp("us", tz="UTC"), nullable=False),
-    pa.field("updated_at", pa.timestamp("us", tz="UTC"), nullable=False),
-])
+REVIEWS_CORE_BQ_SCHEMA = [
+    bigquery.SchemaField("recommendationid", "STRING", mode="REQUIRED"),
+    bigquery.SchemaField("appid", "INT64", mode="REQUIRED"),
+    bigquery.SchemaField("author_steamid", "STRING", mode="REQUIRED"),
+    bigquery.SchemaField("language", "STRING", mode="REQUIRED"),
+    bigquery.SchemaField("review", "STRING", mode="NULLABLE"),
+    bigquery.SchemaField("voted_up", "BOOL", mode="REQUIRED"),
+    bigquery.SchemaField("timestamp_created", "TIMESTAMP", mode="REQUIRED"),
+    bigquery.SchemaField("timestamp_updated", "TIMESTAMP", mode="REQUIRED"),
+    bigquery.SchemaField("timestamp_updated_unix", "INT64", mode="REQUIRED"),
+    bigquery.SchemaField("playtime_at_review", "INT64", mode="NULLABLE"),
+    bigquery.SchemaField("steam_purchase", "BOOL", mode="REQUIRED"),
+    bigquery.SchemaField("received_for_free", "BOOL", mode="REQUIRED"),
+    bigquery.SchemaField("written_during_early_access", "BOOL", mode="REQUIRED"),
+    bigquery.SchemaField("refunded", "BOOL", mode="REQUIRED"),
+    bigquery.SchemaField("first_scraped_at", "TIMESTAMP", mode="REQUIRED"),
+    bigquery.SchemaField("updated_at", "TIMESTAMP", mode="REQUIRED"),
+]
 
-_METRICS_SCHEMA = pa.schema([
-    pa.field("recommendationid", pa.string(), nullable=False),
-    pa.field("appid", pa.int64(), nullable=False),
-    pa.field("timestamp_created", pa.timestamp("us", tz="UTC"), nullable=False),
-    pa.field("scraped_at", pa.timestamp("us", tz="UTC"), nullable=False),
-    pa.field("votes_up", pa.int64(), nullable=False),
-    pa.field("votes_funny", pa.int64(), nullable=False),
-    pa.field("weighted_vote_score", pa.float64(), nullable=True),
-    pa.field("comment_count", pa.int64(), nullable=False),
-    pa.field("primarily_steam_deck", pa.bool_(), nullable=False),
-    pa.field("author_num_reviews", pa.int64(), nullable=True),
-    pa.field("author_playtime_forever", pa.int64(), nullable=True),
-    pa.field("author_playtime_last_two_weeks", pa.int64(), nullable=True),
-    pa.field("author_last_played", pa.timestamp("us", tz="UTC"), nullable=True),
-])
+REVIEW_METRICS_BQ_SCHEMA = [
+    bigquery.SchemaField("recommendationid", "STRING", mode="REQUIRED"),
+    bigquery.SchemaField("appid", "INT64", mode="REQUIRED"),
+    bigquery.SchemaField("timestamp_created", "TIMESTAMP", mode="REQUIRED"),
+    bigquery.SchemaField("scraped_at", "TIMESTAMP", mode="REQUIRED"),
+    bigquery.SchemaField("votes_up", "INT64", mode="REQUIRED"),
+    bigquery.SchemaField("votes_funny", "INT64", mode="REQUIRED"),
+    bigquery.SchemaField("weighted_vote_score", "FLOAT64", mode="NULLABLE"),
+    bigquery.SchemaField("comment_count", "INT64", mode="REQUIRED"),
+    bigquery.SchemaField("primarily_steam_deck", "BOOL", mode="REQUIRED"),
+    bigquery.SchemaField("author_num_reviews", "INT64", mode="NULLABLE"),
+    bigquery.SchemaField("author_playtime_forever", "INT64", mode="NULLABLE"),
+    bigquery.SchemaField("author_playtime_last_two_weeks", "INT64", mode="NULLABLE"),
+    bigquery.SchemaField("author_last_played", "TIMESTAMP", mode="NULLABLE"),
+]
 
-_STATE_SCHEMA = pa.schema([
-    pa.field("appid", pa.int64(), nullable=False),
-    pa.field("tier", pa.string(), nullable=False),
-    pa.field("catalog_review_count", pa.int64(), nullable=False),
-    pa.field("last_synced_catalog_review_count", pa.int64(), nullable=True),
-    pa.field("high_watermark_updated_unix", pa.int64(), nullable=True),
-    pa.field("backfill_cursor", pa.string(), nullable=True),
-    pa.field("backfill_floor_updated_unix", pa.int64(), nullable=True),
-    pa.field("backfill_complete", pa.bool_(), nullable=False),
-    pa.field("total_pages_fetched", pa.int64(), nullable=False),
-    pa.field("total_reviews_fetched", pa.int64(), nullable=False),
-    pa.field("last_incremental_at", pa.timestamp("us", tz="UTC"), nullable=True),
-    pa.field("last_backfill_at", pa.timestamp("us", tz="UTC"), nullable=True),
-    pa.field("updated_at", pa.timestamp("us", tz="UTC"), nullable=False),
-])
-
+REVIEW_STATE_BQ_SCHEMA = [
+    bigquery.SchemaField("appid", "INT64", mode="REQUIRED"),
+    bigquery.SchemaField("tier", "STRING", mode="REQUIRED"),
+    bigquery.SchemaField("catalog_review_count", "INT64", mode="REQUIRED"),
+    bigquery.SchemaField("last_synced_catalog_review_count", "INT64", mode="NULLABLE"),
+    bigquery.SchemaField("high_watermark_updated_unix", "INT64", mode="NULLABLE"),
+    bigquery.SchemaField("backfill_cursor", "STRING", mode="NULLABLE"),
+    bigquery.SchemaField("backfill_floor_updated_unix", "INT64", mode="NULLABLE"),
+    bigquery.SchemaField("backfill_complete", "BOOL", mode="REQUIRED"),
+    bigquery.SchemaField("total_pages_fetched", "INT64", mode="REQUIRED"),
+    bigquery.SchemaField("total_reviews_fetched", "INT64", mode="REQUIRED"),
+    bigquery.SchemaField("last_incremental_at", "TIMESTAMP", mode="NULLABLE"),
+    bigquery.SchemaField("last_backfill_at", "TIMESTAMP", mode="NULLABLE"),
+    bigquery.SchemaField("updated_at", "TIMESTAMP", mode="REQUIRED"),
+]
 
 def parse_review(appid: int, raw: dict) -> dict:
     rec_id = str(raw.get("recommendationid") or "").strip()
@@ -154,118 +154,50 @@ def _safe_ts(unix_ts: int, fallback: datetime) -> datetime:
     return datetime.fromtimestamp(unix_ts, tz=timezone.utc) if unix_ts >= MIN_STEAM_TS else fallback
 
 
-def reviews_to_core_table(records: list[dict], scraped_at: datetime) -> pa.Table:
-    return pa.table(
+def stamp_review_rows(records: list[dict], scraped_at: datetime) -> list[dict]:
+    """Attach UTC timestamps so a single row dict feeds both core and metrics schemas."""
+    return [
         {
-            "recommendationid": [r["recommendationid"] for r in records],
-            "appid": [r["appid"] for r in records],
-            "author_steamid": [r["author_steamid"] for r in records],
-            "language": [r["language"] for r in records],
-            "review": [r["review"] for r in records],
-            "voted_up": [r["voted_up"] for r in records],
-            "timestamp_created": [_safe_ts(r["timestamp_created_unix"], scraped_at) for r in records],
-            "timestamp_updated": [_safe_ts(r["timestamp_updated_unix"], scraped_at) for r in records],
-            "timestamp_updated_unix": [r["timestamp_updated_unix"] for r in records],
-            "playtime_at_review": [r["playtime_at_review"] for r in records],
-            "steam_purchase": [r["steam_purchase"] for r in records],
-            "received_for_free": [r["received_for_free"] for r in records],
-            "written_during_early_access": [r["written_during_early_access"] for r in records],
-            "refunded": [r["refunded"] for r in records],
-            "first_scraped_at": [scraped_at] * len(records),
-            "updated_at": [scraped_at] * len(records),
-        },
-        schema=_CORE_SCHEMA,
-    )
-
-
-def reviews_to_metrics_table(records: list[dict], scraped_at: datetime) -> pa.Table:
-    return pa.table(
-        {
-            "recommendationid": [r["recommendationid"] for r in records],
-            "appid": [r["appid"] for r in records],
-            "timestamp_created": [_safe_ts(r["timestamp_created_unix"], scraped_at) for r in records],
-            "scraped_at": [scraped_at] * len(records),
-            "votes_up": [r["votes_up"] for r in records],
-            "votes_funny": [r["votes_funny"] for r in records],
-            "weighted_vote_score": [r["weighted_vote_score"] for r in records],
-            "comment_count": [r["comment_count"] for r in records],
-            "primarily_steam_deck": [r["primarily_steam_deck"] for r in records],
-            "author_num_reviews": [r["author_num_reviews"] for r in records],
-            "author_playtime_forever": [r["author_playtime_forever"] for r in records],
-            "author_playtime_last_two_weeks": [r["author_playtime_last_two_weeks"] for r in records],
-            "author_last_played": [
+            **r,
+            "timestamp_created": _safe_ts(r["timestamp_created_unix"], scraped_at),
+            "timestamp_updated": _safe_ts(r["timestamp_updated_unix"], scraped_at),
+            "author_last_played": (
                 datetime.fromtimestamp(r["author_last_played_unix"], tz=timezone.utc)
                 if r["author_last_played_unix"] and r["author_last_played_unix"] >= MIN_STEAM_TS
                 else None
-                for r in records
-            ],
-        },
-        schema=_METRICS_SCHEMA,
+            ),
+            "first_scraped_at": scraped_at,
+            "scraped_at": scraped_at,
+            "updated_at": scraped_at,
+        }
+        for r in records
+    ]
+
+
+def _ensure_tables(bq: bigquery.Client, ds_id: str, *, skip_metrics: bool) -> None:
+    ensure_table(
+        bq,
+        f"{ds_id}.reviews",
+        REVIEWS_CORE_BQ_SCHEMA,
+        time_partitioning=bigquery.TimePartitioning(type_=bigquery.TimePartitioningType.YEAR, field="timestamp_created"),
+        clustering_fields=["appid", "author_steamid", "recommendationid"],
     )
-
-
-def states_to_table(states: list[dict], updated_at: datetime) -> pa.Table:
-    deduped = list({s["appid"]: s for s in states}.values())
-    return pa.table(
-        {
-            "appid": [s["appid"] for s in deduped],
-            "tier": [s["tier"] for s in deduped],
-            "catalog_review_count": [s["catalog_review_count"] for s in deduped],
-            "last_synced_catalog_review_count": [s["last_synced_catalog_review_count"] for s in deduped],
-            "high_watermark_updated_unix": [s["high_watermark_updated_unix"] for s in deduped],
-            "backfill_cursor": [s["backfill_cursor"] for s in deduped],
-            "backfill_floor_updated_unix": [s["backfill_floor_updated_unix"] for s in deduped],
-            "backfill_complete": [s["backfill_complete"] for s in deduped],
-            "total_pages_fetched": [s["total_pages_fetched"] for s in deduped],
-            "total_reviews_fetched": [s["total_reviews_fetched"] for s in deduped],
-            "last_incremental_at": [s["last_incremental_at"] for s in deduped],
-            "last_backfill_at": [s["last_backfill_at"] for s in deduped],
-            "updated_at": [updated_at] * len(deduped),
-        },
-        schema=_STATE_SCHEMA,
+    ensure_table(
+        bq,
+        f"{ds_id}.reviews_edits",
+        REVIEWS_CORE_BQ_SCHEMA,
+        time_partitioning=bigquery.TimePartitioning(type_=bigquery.TimePartitioningType.YEAR, field="timestamp_updated"),
+        clustering_fields=["appid", "recommendationid", "timestamp_updated"],
     )
-
-
-def _ensure_tables(bq: bigquery.Client, ds_id: str, location: str, *, skip_metrics: bool) -> None:
-    core_cols = """
-        recommendationid STRING NOT NULL, appid INT64 NOT NULL, author_steamid STRING NOT NULL,
-        language STRING NOT NULL, review STRING, voted_up BOOL NOT NULL,
-        timestamp_created TIMESTAMP NOT NULL, timestamp_updated TIMESTAMP NOT NULL,
-        timestamp_updated_unix INT64 NOT NULL, playtime_at_review INT64,
-        steam_purchase BOOL NOT NULL, received_for_free BOOL NOT NULL,
-        written_during_early_access BOOL NOT NULL, refunded BOOL NOT NULL,
-        first_scraped_at TIMESTAMP NOT NULL, updated_at TIMESTAMP NOT NULL
-    """
-    bq.query(f"""
-    CREATE TABLE IF NOT EXISTS `{ds_id}.reviews` ({core_cols})
-    PARTITION BY TIMESTAMP_TRUNC(timestamp_created, YEAR)
-    CLUSTER BY appid, author_steamid, recommendationid
-    """, location=location).result()
-    bq.query(f"""
-    CREATE TABLE IF NOT EXISTS `{ds_id}.reviews_edits` ({core_cols})
-    PARTITION BY TIMESTAMP_TRUNC(timestamp_updated, YEAR)
-    CLUSTER BY appid, recommendationid, timestamp_updated
-    """, location=location).result()
     if not skip_metrics:
-        bq.query(f"""
-        CREATE TABLE IF NOT EXISTS `{ds_id}.review_metrics` (
-            recommendationid STRING NOT NULL, appid INT64 NOT NULL,
-            timestamp_created TIMESTAMP NOT NULL, scraped_at TIMESTAMP NOT NULL,
-            votes_up INT64 NOT NULL, votes_funny INT64 NOT NULL, weighted_vote_score FLOAT64,
-            comment_count INT64 NOT NULL, primarily_steam_deck BOOL NOT NULL,
-            author_num_reviews INT64, author_playtime_forever INT64,
-            author_playtime_last_two_weeks INT64, author_last_played TIMESTAMP
-        ) PARTITION BY TIMESTAMP_TRUNC(timestamp_created, YEAR) CLUSTER BY appid, recommendationid
-        """, location=location).result()
-    bq.query(f"""
-    CREATE TABLE IF NOT EXISTS `{ds_id}.review_sync_state` (
-        appid INT64 NOT NULL, tier STRING NOT NULL, catalog_review_count INT64 NOT NULL,
-        last_synced_catalog_review_count INT64, high_watermark_updated_unix INT64,
-        backfill_cursor STRING, backfill_floor_updated_unix INT64, backfill_complete BOOL NOT NULL,
-        total_pages_fetched INT64 NOT NULL, total_reviews_fetched INT64 NOT NULL,
-        last_incremental_at TIMESTAMP, last_backfill_at TIMESTAMP, updated_at TIMESTAMP NOT NULL
-    ) CLUSTER BY appid
-    """, location=location).result()
+        ensure_table(
+            bq,
+            f"{ds_id}.review_metrics",
+            REVIEW_METRICS_BQ_SCHEMA,
+            time_partitioning=bigquery.TimePartitioning(type_=bigquery.TimePartitioningType.YEAR, field="timestamp_created"),
+            clustering_fields=["appid", "recommendationid"],
+        )
+    ensure_table(bq, f"{ds_id}.review_sync_state", REVIEW_STATE_BQ_SCHEMA, clustering_fields=["appid"])
 
     tables = [f"{ds_id}.reviews", f"{ds_id}.reviews_edits"]
     if not skip_metrics:
@@ -333,32 +265,14 @@ def run_reviews_sync(
 
     bq = bigquery.Client(project=project, location=location)
     ensure_datasets(bq, project, dataset, staging, location)
-    ensure_pipeline_runs(bq, ds_id, location)
-    _ensure_tables(bq, ds_id, location, skip_metrics=skip_metrics)
+    ensure_pipeline_runs(bq, ds_id)
+    _ensure_tables(bq, ds_id, skip_metrics=skip_metrics)
 
     if not skip_state_seed and explicit_appids is None:
-        bq.query(f"""
-        MERGE `{state_tbl}` T
-        USING (
-            SELECT appid, IFNULL(review_count, 0) AS catalog_review_count,
-                CASE
-                    WHEN IFNULL(review_count, 0) >= 10000 OR (release_date IS NOT NULL AND release_date >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 90 DAY)) THEN 'HOT'
-                    WHEN IFNULL(review_count, 0) >= 1000 THEN 'WARM'
-                    ELSE 'COLD'
-                END AS tier
-            FROM `{ds_id}.app_details`
-            WHERE IFNULL(review_count, 0) > 0 OR is_coming_soon = FALSE
-        ) S ON T.appid = S.appid
-        WHEN MATCHED AND (T.catalog_review_count IS DISTINCT FROM S.catalog_review_count OR T.tier IS DISTINCT FROM S.tier) THEN
-            UPDATE SET catalog_review_count = S.catalog_review_count, tier = S.tier,
-                backfill_complete = IF(T.catalog_review_count = 0 AND S.catalog_review_count > 0 AND T.high_watermark_updated_unix IS NULL, FALSE, T.backfill_complete),
-                updated_at = CURRENT_TIMESTAMP()
-        WHEN NOT MATCHED THEN
-            INSERT (appid, tier, catalog_review_count, last_synced_catalog_review_count, high_watermark_updated_unix,
-                    backfill_cursor, backfill_floor_updated_unix, backfill_complete, total_pages_fetched,
-                    total_reviews_fetched, last_incremental_at, last_backfill_at, updated_at)
-            VALUES (S.appid, S.tier, S.catalog_review_count, NULL, NULL, NULL, NULL, FALSE, 0, 0, NULL, NULL, CURRENT_TIMESTAMP())
-        """, location=location).result()
+        bq.query(
+            load_sql("reviews_seed_state.sql", state_tbl=state_tbl, details_tbl=f"{ds_id}.app_details"),
+            location=location,
+        ).result()
 
     run_id = uuid.uuid4().hex
     started_at = datetime.now(timezone.utc)
@@ -383,27 +297,12 @@ def run_reviews_sync(
     def _upsert_states(states: list[dict], now_ts: datetime) -> None:
         if not states:
             return
-        load_parquet(bq, state_stg, states_to_table(states, now_ts), location=location)
-        bq.query(f"""
-        MERGE `{state_tbl}` T USING `{state_stg}` S ON T.appid = S.appid
-        WHEN MATCHED THEN UPDATE SET
-            tier = S.tier, catalog_review_count = S.catalog_review_count,
-            last_synced_catalog_review_count = S.last_synced_catalog_review_count,
-            high_watermark_updated_unix = S.high_watermark_updated_unix,
-            backfill_cursor = S.backfill_cursor, backfill_floor_updated_unix = S.backfill_floor_updated_unix,
-            backfill_complete = S.backfill_complete, total_pages_fetched = S.total_pages_fetched,
-            total_reviews_fetched = S.total_reviews_fetched, last_incremental_at = S.last_incremental_at,
-            last_backfill_at = S.last_backfill_at, updated_at = S.updated_at
-        WHEN NOT MATCHED THEN INSERT (
-            appid, tier, catalog_review_count, last_synced_catalog_review_count, high_watermark_updated_unix,
-            backfill_cursor, backfill_floor_updated_unix, backfill_complete, total_pages_fetched,
-            total_reviews_fetched, last_incremental_at, last_backfill_at, updated_at
-        ) VALUES (
-            S.appid, S.tier, S.catalog_review_count, S.last_synced_catalog_review_count, S.high_watermark_updated_unix,
-            S.backfill_cursor, S.backfill_floor_updated_unix, S.backfill_complete, S.total_pages_fetched,
-            S.total_reviews_fetched, S.last_incremental_at, S.last_backfill_at, S.updated_at
-        )
-        """, location=location).result()
+        deduped = [{**s, "updated_at": now_ts} for s in {s["appid"]: s for s in states}.values()]
+        load_rows_parquet(bq, state_stg, deduped, REVIEW_STATE_BQ_SCHEMA, location=location)
+        bq.query(
+            load_sql("reviews_state_merge.sql", state_tbl=state_tbl, staging_tbl=state_stg),
+            location=location,
+        ).result()
 
     def _flush(new_revs: list[dict], edit_revs: list[dict], states: list[dict]) -> None:
         nonlocal inserted, updated, metrics_ins
@@ -412,10 +311,11 @@ def run_reviews_sync(
         now_ts = datetime.now(timezone.utc)
         uniq_new = dedupe_reviews(new_revs)
         if uniq_new:
+            stamped = stamp_review_rows(uniq_new, now_ts)
             before = int(bq.get_table(reviews_tbl).num_rows or 0)
-            load_parquet(bq, reviews_tbl, reviews_to_core_table(uniq_new, now_ts), write_disposition="WRITE_APPEND", location=location)
+            load_rows_parquet(bq, reviews_tbl, stamped, REVIEWS_CORE_BQ_SCHEMA, write_disposition="WRITE_APPEND", location=location)
             if not skip_metrics:
-                load_parquet(bq, metrics_tbl, reviews_to_metrics_table(uniq_new, now_ts), write_disposition="WRITE_APPEND", location=location)
+                load_rows_parquet(bq, metrics_tbl, stamped, REVIEW_METRICS_BQ_SCHEMA, write_disposition="WRITE_APPEND", location=location)
                 metrics_ins += len(uniq_new)
             after = int(bq.get_table(reviews_tbl).num_rows or 0)
             if (after - before) != len(uniq_new):
@@ -424,7 +324,7 @@ def run_reviews_sync(
 
         uniq_edits = dedupe_reviews(edit_revs)
         if uniq_edits:
-            load_parquet(bq, edits_tbl, reviews_to_core_table(uniq_edits, now_ts), write_disposition="WRITE_APPEND", location=location)
+            load_rows_parquet(bq, edits_tbl, stamp_review_rows(uniq_edits, now_ts), REVIEWS_CORE_BQ_SCHEMA, write_disposition="WRITE_APPEND", location=location)
             updated += len(uniq_edits)
 
         _upsert_states(states, now_ts)
@@ -446,16 +346,11 @@ def run_reviews_sync(
                     candidates = [s for s in _fetch_states_by_ids(explicit_appids) if s["high_watermark_updated_unix"] is not None]
                 else:
                     cfg = bigquery.QueryJobConfig(query_parameters=[bigquery.ScalarQueryParameter("limit", "INT64", app_limit)])
-                    rows = bq.query(f"""
-                    SELECT * FROM `{state_tbl}`
-                    WHERE high_watermark_updated_unix IS NOT NULL AND (
-                        (tier = 'HOT' AND (last_incremental_at IS NULL OR last_incremental_at < TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 20 HOUR)))
-                        OR (tier = 'WARM' AND (last_incremental_at IS NULL OR last_incremental_at < TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 72 HOUR)))
-                        OR (tier = 'COLD' AND catalog_review_count > IFNULL(last_synced_catalog_review_count, 0))
-                    )
-                    ORDER BY CASE tier WHEN 'HOT' THEN 1 WHEN 'WARM' THEN 2 ELSE 3 END, last_incremental_at ASC NULLS FIRST, catalog_review_count DESC
-                    LIMIT @limit
-                    """, job_config=cfg, location=location).result()
+                    rows = bq.query(
+                        load_sql("reviews_incremental_candidates.sql", state_tbl=state_tbl),
+                        job_config=cfg,
+                        location=location,
+                    ).result()
                     candidates = [_row_to_state(r) for r in rows]
 
                 new_buf, edit_buf, dirty_states = [], [], []
@@ -538,7 +433,12 @@ def run_reviews_sync(
                                 order, "total_pages_fetched ASC, catalog_review_count DESC, appid ASC"
                             )
                             rows = bq.query(
-                                f"SELECT * FROM `{state_tbl}` WHERE {' AND '.join(clauses)} ORDER BY {order_sql} LIMIT @limit",
+                                load_sql(
+                                    "reviews_backfill_candidates.sql",
+                                    state_tbl=state_tbl,
+                                    where_clause=" AND ".join(clauses),
+                                    order_sql=order_sql,
+                                ),
                                 job_config=bigquery.QueryJobConfig(query_parameters=params),
                                 location=location,
                             ).result()

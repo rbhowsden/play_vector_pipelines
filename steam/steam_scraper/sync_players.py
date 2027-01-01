@@ -13,18 +13,20 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-import pyarrow as pa
 from google.cloud import bigquery
 
 from .bq import (
     NUM_STEAMID_BUCKETS,
     bq_env,
     bucket_filter,
+    bucket_range_partitioning,
     compute_steamid_bucket,
     ensure_datasets,
     ensure_pipeline_runs,
     ensure_player_sync_state,
-    load_parquet,
+    ensure_table,
+    load_rows_parquet,
+    load_sql,
     record_run,
     safe_record_failed_run,
     sanitize_utf8,
@@ -38,30 +40,49 @@ URL = "https://api.steampowered.com/ISteamUser/GetPlayerSummaries/v2/"
 BATCH_SIZE = 100
 VISIBILITY_PUBLIC = 3
 
-_PLAYERS_SCHEMA = pa.schema([
-    pa.field("steamid", pa.string(), nullable=False),
-    pa.field("steamid_bucket", pa.int64(), nullable=False),
-    pa.field("found_in_api", pa.bool_(), nullable=False),
-    pa.field("community_visibility_state", pa.int64(), nullable=True),
-    pa.field("is_profile_public", pa.bool_(), nullable=False),
-    pa.field("profile_state", pa.int64(), nullable=True),
-    pa.field("persona_name", pa.string(), nullable=True),
-    pa.field("profile_url", pa.string(), nullable=True),
-    pa.field("avatar_hash", pa.string(), nullable=True),
-    pa.field("persona_state", pa.int64(), nullable=True),
-    pa.field("comment_permission", pa.int64(), nullable=True),
-    pa.field("real_name", pa.string(), nullable=True),
-    pa.field("primary_clan_id", pa.string(), nullable=True),
-    pa.field("time_created", pa.timestamp("us", tz="UTC"), nullable=True),
-    pa.field("last_logoff", pa.timestamp("us", tz="UTC"), nullable=True),
-    pa.field("loc_country_code", pa.string(), nullable=True),
-    pa.field("loc_state_code", pa.string(), nullable=True),
-    pa.field("loc_city_id", pa.int64(), nullable=True),
-    pa.field("profile_hash", pa.string(), nullable=False),
-    pa.field("synced_at", pa.timestamp("us", tz="UTC"), nullable=False),
-])
+PLAYERS_BQ_SCHEMA = [
+    bigquery.SchemaField("steamid", "STRING", mode="REQUIRED"),
+    bigquery.SchemaField("steamid_bucket", "INT64", mode="REQUIRED"),
+    bigquery.SchemaField("found_in_api", "BOOL", mode="REQUIRED"),
+    bigquery.SchemaField("community_visibility_state", "INT64", mode="NULLABLE"),
+    bigquery.SchemaField("is_profile_public", "BOOL", mode="REQUIRED"),
+    bigquery.SchemaField("profile_state", "INT64", mode="NULLABLE"),
+    bigquery.SchemaField("persona_name", "STRING", mode="NULLABLE"),
+    bigquery.SchemaField("profile_url", "STRING", mode="NULLABLE"),
+    bigquery.SchemaField("avatar_hash", "STRING", mode="NULLABLE"),
+    bigquery.SchemaField("persona_state", "INT64", mode="NULLABLE"),
+    bigquery.SchemaField("comment_permission", "INT64", mode="NULLABLE"),
+    bigquery.SchemaField("real_name", "STRING", mode="NULLABLE"),
+    bigquery.SchemaField("primary_clan_id", "STRING", mode="NULLABLE"),
+    bigquery.SchemaField("time_created", "TIMESTAMP", mode="NULLABLE"),
+    bigquery.SchemaField("last_logoff", "TIMESTAMP", mode="NULLABLE"),
+    bigquery.SchemaField("loc_country_code", "STRING", mode="NULLABLE"),
+    bigquery.SchemaField("loc_state_code", "STRING", mode="NULLABLE"),
+    bigquery.SchemaField("loc_city_id", "INT64", mode="NULLABLE"),
+    bigquery.SchemaField("profile_hash", "STRING", mode="REQUIRED"),
+    bigquery.SchemaField("first_seen_at", "TIMESTAMP", mode="REQUIRED"),
+    bigquery.SchemaField("last_synced_at", "TIMESTAMP", mode="REQUIRED"),
+    bigquery.SchemaField("updated_at", "TIMESTAMP", mode="REQUIRED"),
+]
 
-_NON_PK_COLS = [f.name for f in _PLAYERS_SCHEMA if f.name not in {"steamid", "steamid_bucket", "synced_at"}]
+PLAYERS_HISTORY_BQ_SCHEMA = [
+    bigquery.SchemaField("steamid", "STRING", mode="REQUIRED"),
+    bigquery.SchemaField("snapshot_at", "TIMESTAMP", mode="REQUIRED"),
+    bigquery.SchemaField("change_type", "STRING", mode="REQUIRED"),
+    bigquery.SchemaField("found_in_api", "BOOL", mode="REQUIRED"),
+    bigquery.SchemaField("prev_visibility_state", "INT64", mode="NULLABLE"),
+    bigquery.SchemaField("community_visibility_state", "INT64", mode="NULLABLE"),
+    bigquery.SchemaField("prev_is_profile_public", "BOOL", mode="NULLABLE"),
+    bigquery.SchemaField("is_profile_public", "BOOL", mode="REQUIRED"),
+    bigquery.SchemaField("persona_name", "STRING", mode="NULLABLE"),
+    bigquery.SchemaField("loc_country_code", "STRING", mode="NULLABLE"),
+    bigquery.SchemaField("profile_hash", "STRING", mode="REQUIRED"),
+]
+
+PLAYERS_STAGING_BQ_SCHEMA = [
+    *PLAYERS_BQ_SCHEMA[:-3],
+    bigquery.SchemaField("synced_at", "TIMESTAMP", mode="REQUIRED"),
+]
 
 
 def _int_or_none(v) -> int | None:
@@ -106,17 +127,17 @@ def parse_player_summary(raw: dict) -> dict:
         "community_visibility_state": vis,
         "is_profile_public": (vis == VISIBILITY_PUBLIC),
         "profile_state": _int_or_none(raw.get("profilestate")),
-        "persona_name": _str_or_none(raw.get("personaname")),
-        "profile_url": _str_or_none(raw.get("profileurl")),
-        "avatar_hash": _str_or_none(raw.get("avatarhash")),
+        "persona_name": sanitize_utf8(_str_or_none(raw.get("personaname"))),
+        "profile_url": sanitize_utf8(_str_or_none(raw.get("profileurl"))),
+        "avatar_hash": sanitize_utf8(_str_or_none(raw.get("avatarhash"))),
         "persona_state": _int_or_none(raw.get("personastate")),
         "comment_permission": _int_or_none(raw.get("commentpermission")),
-        "real_name": _str_or_none(raw.get("realname")),
-        "primary_clan_id": _str_or_none(raw.get("primaryclanid")),
-        "time_created_unix": _pos_int(raw.get("timecreated")),
-        "last_logoff_unix": _pos_int(raw.get("lastlogoff")),
-        "loc_country_code": _str_or_none(raw.get("loccountrycode")),
-        "loc_state_code": _str_or_none(raw.get("locstatecode")),
+        "real_name": sanitize_utf8(_str_or_none(raw.get("realname"))),
+        "primary_clan_id": sanitize_utf8(_str_or_none(raw.get("primaryclanid"))),
+        "time_created": unix_to_utc(_pos_int(raw.get("timecreated"))),
+        "last_logoff": unix_to_utc(_pos_int(raw.get("lastlogoff"))),
+        "loc_country_code": sanitize_utf8(_str_or_none(raw.get("loccountrycode"))),
+        "loc_state_code": sanitize_utf8(_str_or_none(raw.get("locstatecode"))),
         "loc_city_id": _int_or_none(raw.get("loccityid")),
     }
     row["profile_hash"] = compute_profile_hash(row)
@@ -130,66 +151,29 @@ def missing_player_row(steamid: str) -> dict:
         "community_visibility_state": None, "is_profile_public": False, "profile_state": None,
         "persona_name": None, "profile_url": None, "avatar_hash": None, "persona_state": None,
         "comment_permission": None, "real_name": None, "primary_clan_id": None,
-        "time_created_unix": None, "last_logoff_unix": None,
+        "time_created": None, "last_logoff": None,
         "loc_country_code": None, "loc_state_code": None, "loc_city_id": None,
     }
     row["profile_hash"] = compute_profile_hash(row)
     return row
 
 
-def players_to_arrow_table(rows: list[dict], synced_at: datetime) -> pa.Table:
-    deduped = list({r["steamid"]: r for r in rows}.values())
-    return pa.table(
-        {
-            "steamid": [r["steamid"] for r in deduped],
-            "steamid_bucket": [r["steamid_bucket"] for r in deduped],
-            "found_in_api": [r["found_in_api"] for r in deduped],
-            "community_visibility_state": [r["community_visibility_state"] for r in deduped],
-            "is_profile_public": [r["is_profile_public"] for r in deduped],
-            "profile_state": [r["profile_state"] for r in deduped],
-            "persona_name": [sanitize_utf8(r["persona_name"]) for r in deduped],
-            "profile_url": [sanitize_utf8(r["profile_url"]) for r in deduped],
-            "avatar_hash": [sanitize_utf8(r["avatar_hash"]) for r in deduped],
-            "persona_state": [r["persona_state"] for r in deduped],
-            "comment_permission": [r["comment_permission"] for r in deduped],
-            "real_name": [sanitize_utf8(r["real_name"]) for r in deduped],
-            "primary_clan_id": [sanitize_utf8(r["primary_clan_id"]) for r in deduped],
-            "time_created": [unix_to_utc(r["time_created_unix"]) for r in deduped],
-            "last_logoff": [unix_to_utc(r["last_logoff_unix"]) for r in deduped],
-            "loc_country_code": [sanitize_utf8(r["loc_country_code"]) for r in deduped],
-            "loc_state_code": [sanitize_utf8(r["loc_state_code"]) for r in deduped],
-            "loc_city_id": [r["loc_city_id"] for r in deduped],
-            "profile_hash": [r["profile_hash"] for r in deduped],
-            "synced_at": [synced_at] * len(deduped),
-        },
-        schema=_PLAYERS_SCHEMA,
-    )
-
-
 def _ensure_tables(bq: bigquery.Client, ds_id: str, location: str) -> None:
     ensure_player_sync_state(bq, ds_id, location)
-    bq.query(f"""
-    CREATE TABLE IF NOT EXISTS `{ds_id}.players` (
-        steamid STRING NOT NULL, steamid_bucket INT64 NOT NULL, found_in_api BOOL NOT NULL,
-        community_visibility_state INT64, is_profile_public BOOL NOT NULL, profile_state INT64,
-        persona_name STRING, profile_url STRING, avatar_hash STRING, persona_state INT64,
-        comment_permission INT64, real_name STRING, primary_clan_id STRING,
-        time_created TIMESTAMP, last_logoff TIMESTAMP,
-        loc_country_code STRING, loc_state_code STRING, loc_city_id INT64,
-        profile_hash STRING NOT NULL, first_seen_at TIMESTAMP NOT NULL,
-        last_synced_at TIMESTAMP NOT NULL, updated_at TIMESTAMP NOT NULL
+    ensure_table(
+        bq,
+        f"{ds_id}.players",
+        PLAYERS_BQ_SCHEMA,
+        range_partitioning=bucket_range_partitioning(),
+        clustering_fields=["steamid"],
     )
-    PARTITION BY RANGE_BUCKET(steamid_bucket, GENERATE_ARRAY(0, {NUM_STEAMID_BUCKETS}, 1))
-    CLUSTER BY steamid
-    """, location=location).result()
-    bq.query(f"""
-    CREATE TABLE IF NOT EXISTS `{ds_id}.players_history` (
-        steamid STRING NOT NULL, snapshot_at TIMESTAMP NOT NULL, change_type STRING NOT NULL,
-        found_in_api BOOL NOT NULL, prev_visibility_state INT64, community_visibility_state INT64,
-        prev_is_profile_public BOOL, is_profile_public BOOL NOT NULL,
-        persona_name STRING, loc_country_code STRING, profile_hash STRING NOT NULL
-    ) PARTITION BY DATE(snapshot_at) CLUSTER BY steamid
-    """, location=location).result()
+    ensure_table(
+        bq,
+        f"{ds_id}.players_history",
+        PLAYERS_HISTORY_BQ_SCHEMA,
+        time_partitioning=bigquery.TimePartitioning(type_=bigquery.TimePartitioningType.DAY, field="snapshot_at"),
+        clustering_fields=["steamid"],
+    )
 
 
 def run_players_sync(
@@ -222,7 +206,7 @@ def run_players_sync(
 
     bq = bigquery.Client(project=project, location=location)
     ensure_datasets(bq, project, dataset, staging, location)
-    ensure_pipeline_runs(bq, ds_id, location)
+    ensure_pipeline_runs(bq, ds_id)
     _ensure_tables(bq, ds_id, location)
 
     run_id = uuid.uuid4().hex[:12]
@@ -233,46 +217,24 @@ def run_players_sync(
 
     seeded = 0
     if seed_from_reviews:
-        job = bq.query(f"""
-        MERGE `{state_tbl}` T
-        USING (
-            SELECT author_steamid AS steamid,
-                COALESCE(MOD(ABS(SAFE_CAST(author_steamid AS INT64)), {NUM_STEAMID_BUCKETS}), 0) AS steamid_bucket,
-                COUNT(*) AS review_count, MAX(timestamp_created) AS last_review_at
-            FROM `{ds_id}.reviews` WHERE author_steamid IS NOT NULL AND author_steamid != '' GROUP BY author_steamid
-        ) S ON T.steamid_bucket = S.steamid_bucket AND T.steamid = S.steamid
-        WHEN MATCHED AND (T.review_count != S.review_count OR T.last_review_at IS DISTINCT FROM S.last_review_at OR NOT ('review' IN UNNEST(T.sources))) THEN
-            UPDATE SET review_count = S.review_count, last_review_at = S.last_review_at,
-                sources = IF('review' IN UNNEST(T.sources), T.sources, ARRAY_CONCAT(T.sources, ['review'])), updated_at = CURRENT_TIMESTAMP()
-        WHEN NOT MATCHED THEN
-            INSERT (steamid, steamid_bucket, first_source, sources, review_count, last_review_at, first_seen_at, updated_at)
-            VALUES (S.steamid, S.steamid_bucket, 'review', ['review'], S.review_count, S.last_review_at, CURRENT_TIMESTAMP(), CURRENT_TIMESTAMP())
-        """, location=location)
+        job = bq.query(
+            load_sql("players_seed_reviews.sql", state_tbl=state_tbl, reviews_tbl=f"{ds_id}.reviews", num_buckets=NUM_STEAMID_BUCKETS),
+            location=location,
+        )
         job.result()
         seeded += int(job.num_dml_affected_rows or 0)
     if seed_from_friends:
-        job = bq.query(f"""
-        MERGE `{state_tbl}` T
-        USING (
-            SELECT DISTINCT friend_steamid AS steamid,
-                COALESCE(MOD(ABS(SAFE_CAST(friend_steamid AS INT64)), {NUM_STEAMID_BUCKETS}), 0) AS steamid_bucket
-            FROM `{ds_id}.player_friends` WHERE friend_steamid IS NOT NULL AND friend_steamid != ''
-        ) S ON T.steamid_bucket = S.steamid_bucket AND T.steamid = S.steamid
-        WHEN MATCHED AND NOT ('friend' IN UNNEST(T.sources)) THEN
-            UPDATE SET sources = ARRAY_CONCAT(T.sources, ['friend']), updated_at = CURRENT_TIMESTAMP()
-        WHEN NOT MATCHED THEN
-            INSERT (steamid, steamid_bucket, first_source, sources, review_count, first_seen_at, updated_at)
-            VALUES (S.steamid, S.steamid_bucket, 'friend', ['friend'], 0, CURRENT_TIMESTAMP(), CURRENT_TIMESTAMP())
-        """, location=location)
+        job = bq.query(
+            load_sql("players_seed_friends.sql", state_tbl=state_tbl, friends_tbl=f"{ds_id}.player_friends", num_buckets=NUM_STEAMID_BUCKETS),
+            location=location,
+        )
         job.result()
         seeded += int(job.num_dml_affected_rows or 0)
     if seed_from_reviews or seed_from_friends:
-        bq.query(f"""
-        MERGE `{state_tbl}` T USING `{players_tbl}` S ON T.steamid_bucket = S.steamid_bucket AND T.steamid = S.steamid
-        WHEN MATCHED AND (T.summary_synced_at IS NULL OR T.summary_synced_at < S.last_synced_at) THEN
-            UPDATE SET found_in_api = S.found_in_api, is_profile_public = S.is_profile_public,
-                summary_synced_at = S.last_synced_at, updated_at = CURRENT_TIMESTAMP()
-        """, location=location).result()
+        bq.query(
+            load_sql("players_reconcile_state.sql", state_tbl=state_tbl, players_tbl=players_tbl),
+            location=location,
+        ).result()
 
     if seed_only:
         record_run(bq, ds_id, run_id=run_id, pipeline_name="player_summaries", sync_mode=sync_mode,
@@ -300,50 +262,27 @@ def run_players_sync(
             synced_at = datetime.now(timezone.utc)
             buckets = sorted({r["steamid_bucket"] for r in buf})
             bf = bucket_filter("T", buckets)
-            load_parquet(bq, staging_tbl, players_to_arrow_table(buf, synced_at), location=location)
+            deduped = [{**r, "synced_at": synced_at} for r in {r["steamid"]: r for r in buf}.values()]
+            load_rows_parquet(bq, staging_tbl, deduped, PLAYERS_STAGING_BQ_SCHEMA, location=location)
 
-            h_job = bq.query(f"""
-            INSERT INTO `{history_tbl}` (
-                steamid, snapshot_at, change_type, found_in_api, prev_visibility_state,
-                community_visibility_state, prev_is_profile_public, is_profile_public,
-                persona_name, loc_country_code, profile_hash
+            h_job = bq.query(
+                load_sql("players_history.sql", history_tbl=history_tbl, staging_tbl=staging_tbl, players_tbl=players_tbl, bucket_filter=bf),
+                location=location,
             )
-            SELECT S.steamid, S.synced_at,
-                CASE
-                    WHEN T.steamid IS NULL THEN 'initial'
-                    WHEN T.is_profile_public = TRUE AND S.is_profile_public = FALSE THEN 'public_to_private'
-                    WHEN T.is_profile_public = FALSE AND S.is_profile_public = TRUE THEN 'private_to_public'
-                    ELSE 'profile_changed'
-                END,
-                S.found_in_api, T.community_visibility_state, S.community_visibility_state,
-                T.is_profile_public, S.is_profile_public, S.persona_name, S.loc_country_code, S.profile_hash
-            FROM `{staging_tbl}` S
-            LEFT JOIN `{players_tbl}` T ON T.steamid_bucket = S.steamid_bucket AND T.steamid = S.steamid{bf}
-            WHERE T.steamid IS NULL OR T.profile_hash IS DISTINCT FROM S.profile_hash
-            """, location=location)
             h_job.result()
             history += int(h_job.num_dml_affected_rows or 0)
 
-            upd = ", ".join([f"{c} = S.{c}" for c in _NON_PK_COLS] + ["last_synced_at = S.synced_at", "updated_at = S.synced_at"])
-            ins_c = ", ".join(["steamid", "steamid_bucket", *_NON_PK_COLS, "first_seen_at", "last_synced_at", "updated_at"])
-            ins_v = ", ".join(["S.steamid", "S.steamid_bucket", *[f"S.{c}" for c in _NON_PK_COLS], "S.synced_at", "S.synced_at", "S.synced_at"])
-            m_job = bq.query(f"""
-            MERGE `{players_tbl}` T USING `{staging_tbl}` S
-            ON T.steamid_bucket = S.steamid_bucket AND T.steamid = S.steamid{bf}
-            WHEN MATCHED THEN UPDATE SET {upd}
-            WHEN NOT MATCHED THEN INSERT ({ins_c}) VALUES ({ins_v})
-            """, location=location)
+            m_job = bq.query(
+                load_sql("players_merge.sql", players_tbl=players_tbl, staging_tbl=staging_tbl, bucket_filter=bf),
+                location=location,
+            )
             m_job.result()
             merged += int(m_job.num_dml_affected_rows or 0)
 
-            bq.query(f"""
-            MERGE `{state_tbl}` T USING `{staging_tbl}` S
-            ON T.steamid_bucket = S.steamid_bucket AND T.steamid = S.steamid{bf}
-            WHEN MATCHED THEN UPDATE SET found_in_api = S.found_in_api, is_profile_public = S.is_profile_public,
-                summary_synced_at = S.synced_at, updated_at = S.synced_at
-            WHEN NOT MATCHED THEN INSERT (steamid, steamid_bucket, first_source, sources, review_count, found_in_api, is_profile_public, summary_synced_at, first_seen_at, updated_at)
-                VALUES (S.steamid, S.steamid_bucket, 'direct', ['direct'], 0, S.found_in_api, S.is_profile_public, S.synced_at, S.synced_at, S.synced_at)
-            """, location=location).result()
+            bq.query(
+                load_sql("players_state_merge.sql", state_tbl=state_tbl, staging_tbl=staging_tbl, bucket_filter=bf),
+                location=location,
+            ).result()
             logger.info("Flushed %d players across %d bucket(s) (total=%d pub=%d priv=%d miss=%d)", len(buf), len(buckets), processed, public, private, missing)
             buf.clear()
         except BaseException:
@@ -384,7 +323,7 @@ def run_players_sync(
                         clauses.append("steamid_bucket = @bucket")
                         params.append(bigquery.ScalarQueryParameter("bucket", "INT64", bucket))
                     rows = bq.query(
-                        f"SELECT steamid FROM `{state_tbl}` WHERE {' AND '.join(clauses)} ORDER BY {order_sql} LIMIT @limit",
+                        load_sql("steamid_candidates.sql", state_tbl=state_tbl, where_clause=" AND ".join(clauses), order_sql=order_sql),
                         job_config=bigquery.QueryJobConfig(query_parameters=params),
                         location=location,
                     ).result()

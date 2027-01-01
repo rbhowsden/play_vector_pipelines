@@ -16,3 +16,6 @@ dependencies = [
 
 [tool.setuptools.packages.find]
 include = ["steam_scraper*"]
+
+[tool.setuptools.package-data]
+steam_scraper = ["sql/*.sql"]

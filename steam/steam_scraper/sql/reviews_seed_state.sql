@@ -1,0 +1,63 @@
+MERGE `{state_tbl}` AS T
+USING (
+    SELECT
+        appid,
+        IFNULL(review_count, 0) AS catalog_review_count,
+        CASE
+            WHEN IFNULL(review_count, 0) >= 10000
+                 OR (release_date IS NOT NULL AND release_date >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 90 DAY))
+            THEN 'HOT'
+            WHEN IFNULL(review_count, 0) >= 1000 THEN 'WARM'
+            ELSE 'COLD'
+        END AS tier
+    FROM `{details_tbl}`
+    WHERE IFNULL(review_count, 0) > 0
+       OR is_coming_soon = FALSE
+) AS S
+ON T.appid = S.appid
+WHEN MATCHED AND (
+    T.catalog_review_count IS DISTINCT FROM S.catalog_review_count
+    OR T.tier IS DISTINCT FROM S.tier
+) THEN
+    UPDATE SET
+        catalog_review_count = S.catalog_review_count,
+        tier = S.tier,
+        backfill_complete = IF(
+            T.catalog_review_count = 0
+            AND S.catalog_review_count > 0
+            AND T.high_watermark_updated_unix IS NULL,
+            FALSE,
+            T.backfill_complete
+        ),
+        updated_at = CURRENT_TIMESTAMP()
+WHEN NOT MATCHED THEN
+    INSERT (
+        appid,
+        tier,
+        catalog_review_count,
+        last_synced_catalog_review_count,
+        high_watermark_updated_unix,
+        backfill_cursor,
+        backfill_floor_updated_unix,
+        backfill_complete,
+        total_pages_fetched,
+        total_reviews_fetched,
+        last_incremental_at,
+        last_backfill_at,
+        updated_at
+    )
+    VALUES (
+        S.appid,
+        S.tier,
+        S.catalog_review_count,
+        NULL,
+        NULL,
+        NULL,
+        NULL,
+        FALSE,
+        0,
+        0,
+        NULL,
+        NULL,
+        CURRENT_TIMESTAMP()
+    )

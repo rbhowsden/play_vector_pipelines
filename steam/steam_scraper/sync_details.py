@@ -12,14 +12,15 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-import pyarrow as pa
 from google.cloud import bigquery
 
 from .bq import (
     bq_env,
     ensure_datasets,
     ensure_pipeline_runs,
-    load_parquet,
+    ensure_table,
+    load_rows_parquet,
+    load_sql,
     record_run,
     safe_record_failed_run,
 )
@@ -33,83 +34,115 @@ GET_ITEMS_URL = "https://api.steampowered.com/IStoreBrowseService/GetItems/v1/"
 IMAGE_CDN = "https://shared.fastly.steamstatic.com/store_item_assets/"
 VIDEO_CDN = "https://video.fastly.steamstatic.com/store_trailers/"
 
-_TAGS_SCHEMA = pa.schema([
-    pa.field("tag_id", pa.int64(), nullable=False),
-    pa.field("name", pa.string(), nullable=False),
-    pa.field("updated_at", pa.timestamp("us", tz="UTC"), nullable=False),
-])
+TAGS_BQ_SCHEMA = [
+    bigquery.SchemaField("tag_id", "INT64", mode="REQUIRED"),
+    bigquery.SchemaField("name", "STRING", mode="REQUIRED"),
+    bigquery.SchemaField("updated_at", "TIMESTAMP", mode="REQUIRED"),
+]
 
-_CATEGORIES_SCHEMA = pa.schema([
-    pa.field("category_id", pa.int64(), nullable=False),
-    pa.field("category_type", pa.int64(), nullable=False),
-    pa.field("internal_name", pa.string(), nullable=False),
-    pa.field("display_name", pa.string(), nullable=False),
-    pa.field("updated_at", pa.timestamp("us", tz="UTC"), nullable=False),
-])
+CATEGORIES_BQ_SCHEMA = [
+    bigquery.SchemaField("category_id", "INT64", mode="REQUIRED"),
+    bigquery.SchemaField("category_type", "INT64", mode="REQUIRED"),
+    bigquery.SchemaField("internal_name", "STRING", mode="REQUIRED"),
+    bigquery.SchemaField("display_name", "STRING", mode="REQUIRED"),
+    bigquery.SchemaField("updated_at", "TIMESTAMP", mode="REQUIRED"),
+]
 
-_DETAILS_SCHEMA = pa.schema([
-    pa.field("appid", pa.int64(), nullable=False),
-    pa.field("fetch_success_code", pa.int64(), nullable=False),
-    pa.field("visible", pa.bool_(), nullable=False),
-    pa.field("name", pa.string(), nullable=True),
-    pa.field("item_type", pa.int64(), nullable=True),
-    pa.field("app_type_code", pa.int64(), nullable=True),
-    pa.field("store_url_path", pa.string(), nullable=True),
-    pa.field("short_description", pa.string(), nullable=True),
-    pa.field("full_description_bbcode", pa.string(), nullable=True),
-    pa.field("is_free", pa.bool_(), nullable=False),
-    pa.field("final_price_cents", pa.int64(), nullable=True),
-    pa.field("original_price_cents", pa.int64(), nullable=True),
-    pa.field("discount_pct", pa.int64(), nullable=True),
-    pa.field("formatted_final_price", pa.string(), nullable=True),
-    pa.field("release_date", pa.timestamp("us", tz="UTC"), nullable=True),
-    pa.field("original_steam_release_date", pa.timestamp("us", tz="UTC"), nullable=True),
-    pa.field("original_release_date", pa.timestamp("us", tz="UTC"), nullable=True),
-    pa.field("is_coming_soon", pa.bool_(), nullable=False),
-    pa.field("is_early_access", pa.bool_(), nullable=False),
-    pa.field("custom_release_date_message", pa.string(), nullable=True),
-    pa.field("review_count", pa.int64(), nullable=True),
-    pa.field("review_pct", pa.int64(), nullable=True),
-    pa.field("review_score", pa.int64(), nullable=True),
-    pa.field("review_score_label", pa.string(), nullable=True),
-    pa.field("english_review_count", pa.int64(), nullable=True),
-    pa.field("english_review_pct", pa.int64(), nullable=True),
-    pa.field("developers", pa.list_(pa.string())),
-    pa.field("publishers", pa.list_(pa.string())),
-    pa.field("franchises", pa.list_(pa.string())),
-    pa.field("tag_ids", pa.list_(pa.int64())),
-    pa.field("tag_weights_json", pa.string(), nullable=False),
-    pa.field("player_category_ids", pa.list_(pa.int64())),
-    pa.field("feature_category_ids", pa.list_(pa.int64())),
-    pa.field("controller_category_ids", pa.list_(pa.int64())),
-    pa.field("windows", pa.bool_(), nullable=False),
-    pa.field("mac", pa.bool_(), nullable=False),
-    pa.field("linux", pa.bool_(), nullable=False),
-    pa.field("vr_supported", pa.bool_(), nullable=False),
-    pa.field("steam_deck_compat", pa.int64(), nullable=True),
-    pa.field("steam_os_compat", pa.int64(), nullable=True),
-    pa.field("content_rating", pa.string(), nullable=True),
-    pa.field("content_descriptors", pa.list_(pa.string())),
-    pa.field("required_age", pa.int64(), nullable=True),
-    pa.field("supported_languages_count", pa.int64(), nullable=False),
-    pa.field("full_audio_languages_count", pa.int64(), nullable=False),
-    pa.field("header_image_url", pa.string(), nullable=True),
-    pa.field("cover_image_url", pa.string(), nullable=True),
-    pa.field("cover_image_2x_url", pa.string(), nullable=True),
-    pa.field("main_capsule_url", pa.string(), nullable=True),
-    pa.field("library_hero_url", pa.string(), nullable=True),
-    pa.field("assets_last_modified_unix", pa.int64(), nullable=True),
-    pa.field("screenshot_urls", pa.list_(pa.string())),
-    pa.field("screenshot_thumb_urls", pa.list_(pa.string())),
-    pa.field("trailer_micro_urls", pa.list_(pa.string())),
-    pa.field("trailer_hls_urls", pa.list_(pa.string())),
-    pa.field("links_json", pa.string(), nullable=False),
-    pa.field("content_hash", pa.string(), nullable=False),
-    pa.field("raw_json", pa.string(), nullable=False),
-    pa.field("enriched_at", pa.timestamp("us", tz="UTC"), nullable=False),
-])
+_DETAILS_CORE_BQ_FIELDS = [
+    bigquery.SchemaField("appid", "INT64", mode="REQUIRED"),
+    bigquery.SchemaField("fetch_success_code", "INT64", mode="REQUIRED"),
+    bigquery.SchemaField("visible", "BOOL", mode="REQUIRED"),
+    bigquery.SchemaField("name", "STRING", mode="NULLABLE"),
+    bigquery.SchemaField("item_type", "INT64", mode="NULLABLE"),
+    bigquery.SchemaField("app_type_code", "INT64", mode="NULLABLE"),
+    bigquery.SchemaField("store_url_path", "STRING", mode="NULLABLE"),
+    bigquery.SchemaField("short_description", "STRING", mode="NULLABLE"),
+    bigquery.SchemaField("full_description_bbcode", "STRING", mode="NULLABLE"),
+    bigquery.SchemaField("is_free", "BOOL", mode="REQUIRED"),
+    bigquery.SchemaField("final_price_cents", "INT64", mode="NULLABLE"),
+    bigquery.SchemaField("original_price_cents", "INT64", mode="NULLABLE"),
+    bigquery.SchemaField("discount_pct", "INT64", mode="NULLABLE"),
+    bigquery.SchemaField("formatted_final_price", "STRING", mode="NULLABLE"),
+    bigquery.SchemaField("release_date", "TIMESTAMP", mode="NULLABLE"),
+    bigquery.SchemaField("original_steam_release_date", "TIMESTAMP", mode="NULLABLE"),
+    bigquery.SchemaField("original_release_date", "TIMESTAMP", mode="NULLABLE"),
+    bigquery.SchemaField("is_coming_soon", "BOOL", mode="REQUIRED"),
+    bigquery.SchemaField("is_early_access", "BOOL", mode="REQUIRED"),
+    bigquery.SchemaField("custom_release_date_message", "STRING", mode="NULLABLE"),
+    bigquery.SchemaField("review_count", "INT64", mode="NULLABLE"),
+    bigquery.SchemaField("review_pct", "INT64", mode="NULLABLE"),
+    bigquery.SchemaField("review_score", "INT64", mode="NULLABLE"),
+    bigquery.SchemaField("review_score_label", "STRING", mode="NULLABLE"),
+    bigquery.SchemaField("english_review_count", "INT64", mode="NULLABLE"),
+    bigquery.SchemaField("english_review_pct", "INT64", mode="NULLABLE"),
+    bigquery.SchemaField("developers", "STRING", mode="REPEATED"),
+    bigquery.SchemaField("publishers", "STRING", mode="REPEATED"),
+    bigquery.SchemaField("franchises", "STRING", mode="REPEATED"),
+    bigquery.SchemaField("tag_ids", "INT64", mode="REPEATED"),
+    bigquery.SchemaField("tag_weights_json", "STRING", mode="REQUIRED"),
+    bigquery.SchemaField("player_category_ids", "INT64", mode="REPEATED"),
+    bigquery.SchemaField("feature_category_ids", "INT64", mode="REPEATED"),
+    bigquery.SchemaField("controller_category_ids", "INT64", mode="REPEATED"),
+    bigquery.SchemaField("windows", "BOOL", mode="REQUIRED"),
+    bigquery.SchemaField("mac", "BOOL", mode="REQUIRED"),
+    bigquery.SchemaField("linux", "BOOL", mode="REQUIRED"),
+    bigquery.SchemaField("vr_supported", "BOOL", mode="REQUIRED"),
+    bigquery.SchemaField("steam_deck_compat", "INT64", mode="NULLABLE"),
+    bigquery.SchemaField("steam_os_compat", "INT64", mode="NULLABLE"),
+    bigquery.SchemaField("content_rating", "STRING", mode="NULLABLE"),
+    bigquery.SchemaField("content_descriptors", "STRING", mode="REPEATED"),
+    bigquery.SchemaField("required_age", "INT64", mode="NULLABLE"),
+    bigquery.SchemaField("supported_languages_count", "INT64", mode="REQUIRED"),
+    bigquery.SchemaField("full_audio_languages_count", "INT64", mode="REQUIRED"),
+    bigquery.SchemaField("header_image_url", "STRING", mode="NULLABLE"),
+    bigquery.SchemaField("cover_image_url", "STRING", mode="NULLABLE"),
+    bigquery.SchemaField("cover_image_2x_url", "STRING", mode="NULLABLE"),
+    bigquery.SchemaField("main_capsule_url", "STRING", mode="NULLABLE"),
+    bigquery.SchemaField("library_hero_url", "STRING", mode="NULLABLE"),
+    bigquery.SchemaField("assets_last_modified_unix", "INT64", mode="NULLABLE"),
+    bigquery.SchemaField("screenshot_urls", "STRING", mode="REPEATED"),
+    bigquery.SchemaField("screenshot_thumb_urls", "STRING", mode="REPEATED"),
+    bigquery.SchemaField("trailer_micro_urls", "STRING", mode="REPEATED"),
+    bigquery.SchemaField("trailer_hls_urls", "STRING", mode="REPEATED"),
+    bigquery.SchemaField("links_json", "STRING", mode="REQUIRED"),
+    bigquery.SchemaField("content_hash", "STRING", mode="REQUIRED"),
+    bigquery.SchemaField("raw_json", "STRING", mode="REQUIRED"),
+]
 
-_PAYLOAD_COLS = [f.name for f in _DETAILS_SCHEMA if f.name not in {"appid", "enriched_at"}]
+DETAILS_BQ_SCHEMA = [
+    *_DETAILS_CORE_BQ_FIELDS,
+    bigquery.SchemaField("first_enriched_at", "TIMESTAMP", mode="REQUIRED"),
+    bigquery.SchemaField("updated_at", "TIMESTAMP", mode="REQUIRED"),
+]
+
+DETAILS_HISTORY_BQ_SCHEMA = [
+    bigquery.SchemaField("appid", "INT64", mode="REQUIRED"),
+    bigquery.SchemaField("snapshot_at", "TIMESTAMP", mode="REQUIRED"),
+    bigquery.SchemaField("content_hash", "STRING", mode="REQUIRED"),
+    bigquery.SchemaField("fetch_success_code", "INT64", mode="REQUIRED"),
+    bigquery.SchemaField("visible", "BOOL", mode="REQUIRED"),
+    bigquery.SchemaField("name", "STRING", mode="NULLABLE"),
+    bigquery.SchemaField("is_free", "BOOL", mode="REQUIRED"),
+    bigquery.SchemaField("final_price_cents", "INT64", mode="NULLABLE"),
+    bigquery.SchemaField("original_price_cents", "INT64", mode="NULLABLE"),
+    bigquery.SchemaField("discount_pct", "INT64", mode="NULLABLE"),
+    bigquery.SchemaField("release_date", "TIMESTAMP", mode="NULLABLE"),
+    bigquery.SchemaField("is_coming_soon", "BOOL", mode="REQUIRED"),
+    bigquery.SchemaField("is_early_access", "BOOL", mode="REQUIRED"),
+    bigquery.SchemaField("review_count", "INT64", mode="NULLABLE"),
+    bigquery.SchemaField("review_pct", "INT64", mode="NULLABLE"),
+    bigquery.SchemaField("review_score", "INT64", mode="NULLABLE"),
+    bigquery.SchemaField("tag_ids", "INT64", mode="REPEATED"),
+    bigquery.SchemaField("tag_weights_json", "STRING", mode="REQUIRED"),
+    bigquery.SchemaField("steam_deck_compat", "INT64", mode="NULLABLE"),
+    bigquery.SchemaField("assets_last_modified_unix", "INT64", mode="NULLABLE"),
+    bigquery.SchemaField("short_description", "STRING", mode="NULLABLE"),
+]
+
+DETAILS_STAGING_BQ_SCHEMA = [
+    *_DETAILS_CORE_BQ_FIELDS,
+    bigquery.SchemaField("enriched_at", "TIMESTAMP", mode="REQUIRED"),
+]
 
 
 def _int_or_none(v) -> int | None:
@@ -308,60 +341,17 @@ def fetch_details_batch(http: SteamHttpClient, appids: list[int], *, language: s
     return [by_id.get(a) or parse_store_item({"id": a, "success": 0, "visible": False}) for a in unique_ids]
 
 
-def details_to_arrow_table(rows: list[dict], enriched_at: datetime) -> pa.Table:
-    cols = {f.name: [r[f.name] for r in rows] for f in _DETAILS_SCHEMA if f.name != "enriched_at"}
-    cols["enriched_at"] = [enriched_at] * len(rows)
-    return pa.table(cols, schema=_DETAILS_SCHEMA)
-
-
-def _ensure_tables(bq: bigquery.Client, ds_id: str, location: str) -> None:
-    bq.query(f"""
-    CREATE TABLE IF NOT EXISTS `{ds_id}.tags` (
-        tag_id INT64 NOT NULL, name STRING NOT NULL, updated_at TIMESTAMP NOT NULL
+def _ensure_tables(bq: bigquery.Client, ds_id: str) -> None:
+    ensure_table(bq, f"{ds_id}.tags", TAGS_BQ_SCHEMA)
+    ensure_table(bq, f"{ds_id}.categories", CATEGORIES_BQ_SCHEMA)
+    ensure_table(bq, f"{ds_id}.app_details", DETAILS_BQ_SCHEMA, clustering_fields=["appid"])
+    ensure_table(
+        bq,
+        f"{ds_id}.app_details_history",
+        DETAILS_HISTORY_BQ_SCHEMA,
+        time_partitioning=bigquery.TimePartitioning(type_=bigquery.TimePartitioningType.DAY, field="snapshot_at"),
+        clustering_fields=["appid"],
     )
-    """, location=location).result()
-    bq.query(f"""
-    CREATE TABLE IF NOT EXISTS `{ds_id}.categories` (
-        category_id INT64 NOT NULL, category_type INT64 NOT NULL,
-        internal_name STRING NOT NULL, display_name STRING NOT NULL, updated_at TIMESTAMP NOT NULL
-    )
-    """, location=location).result()
-    bq.query(f"""
-    CREATE TABLE IF NOT EXISTS `{ds_id}.app_details` (
-        appid INT64 NOT NULL, fetch_success_code INT64 NOT NULL, visible BOOL NOT NULL,
-        name STRING, item_type INT64, app_type_code INT64, store_url_path STRING,
-        short_description STRING, full_description_bbcode STRING, is_free BOOL NOT NULL,
-        final_price_cents INT64, original_price_cents INT64, discount_pct INT64, formatted_final_price STRING,
-        release_date TIMESTAMP, original_steam_release_date TIMESTAMP, original_release_date TIMESTAMP,
-        is_coming_soon BOOL NOT NULL, is_early_access BOOL NOT NULL, custom_release_date_message STRING,
-        review_count INT64, review_pct INT64, review_score INT64, review_score_label STRING,
-        english_review_count INT64, english_review_pct INT64,
-        developers ARRAY<STRING>, publishers ARRAY<STRING>, franchises ARRAY<STRING>,
-        tag_ids ARRAY<INT64>, tag_weights_json STRING NOT NULL,
-        player_category_ids ARRAY<INT64>, feature_category_ids ARRAY<INT64>, controller_category_ids ARRAY<INT64>,
-        windows BOOL NOT NULL, mac BOOL NOT NULL, linux BOOL NOT NULL, vr_supported BOOL NOT NULL,
-        steam_deck_compat INT64, steam_os_compat INT64,
-        content_rating STRING, content_descriptors ARRAY<STRING>, required_age INT64,
-        supported_languages_count INT64 NOT NULL, full_audio_languages_count INT64 NOT NULL,
-        header_image_url STRING, cover_image_url STRING, cover_image_2x_url STRING,
-        main_capsule_url STRING, library_hero_url STRING, assets_last_modified_unix INT64,
-        screenshot_urls ARRAY<STRING>, screenshot_thumb_urls ARRAY<STRING>,
-        trailer_micro_urls ARRAY<STRING>, trailer_hls_urls ARRAY<STRING>,
-        links_json STRING NOT NULL, content_hash STRING NOT NULL, raw_json STRING NOT NULL,
-        first_enriched_at TIMESTAMP NOT NULL, updated_at TIMESTAMP NOT NULL
-    ) CLUSTER BY appid
-    """, location=location).result()
-    bq.query(f"""
-    CREATE TABLE IF NOT EXISTS `{ds_id}.app_details_history` (
-        appid INT64 NOT NULL, snapshot_at TIMESTAMP NOT NULL, content_hash STRING NOT NULL,
-        fetch_success_code INT64 NOT NULL, visible BOOL NOT NULL, name STRING, is_free BOOL NOT NULL,
-        final_price_cents INT64, original_price_cents INT64, discount_pct INT64, release_date TIMESTAMP,
-        is_coming_soon BOOL NOT NULL, is_early_access BOOL NOT NULL,
-        review_count INT64, review_pct INT64, review_score INT64,
-        tag_ids ARRAY<INT64>, tag_weights_json STRING NOT NULL,
-        steam_deck_compat INT64, assets_last_modified_unix INT64, short_description STRING
-    ) PARTITION BY DATE(snapshot_at) CLUSTER BY appid
-    """, location=location).result()
 
 
 def run_details_sync(
@@ -388,8 +378,8 @@ def run_details_sync(
 
     bq = bigquery.Client(project=project, location=location)
     ensure_datasets(bq, project, dataset, staging, location)
-    ensure_pipeline_runs(bq, ds_id, location)
-    _ensure_tables(bq, ds_id, location)
+    ensure_pipeline_runs(bq, ds_id)
+    _ensure_tables(bq, ds_id)
 
     run_id = uuid.uuid4().hex
     started_at = datetime.now(timezone.utc)
@@ -400,40 +390,26 @@ def run_details_sync(
         nonlocal inserted, updated, history, cleared
         if not buf:
             return
-        load_parquet(bq, staging_tbl, details_to_arrow_table(buf, datetime.now(timezone.utc)), location=location)
+        now_ts = datetime.now(timezone.utc)
+        load_rows_parquet(bq, staging_tbl, [{**r, "enriched_at": now_ts} for r in buf], DETAILS_STAGING_BQ_SCHEMA, location=location)
 
-        h_job = bq.query(f"""
-        INSERT INTO `{history_tbl}` (
-            appid, snapshot_at, content_hash, fetch_success_code, visible, name, is_free,
-            final_price_cents, original_price_cents, discount_pct, release_date,
-            is_coming_soon, is_early_access, review_count, review_pct, review_score,
-            tag_ids, tag_weights_json, steam_deck_compat, assets_last_modified_unix, short_description
+        h_job = bq.query(
+            load_sql("details_history.sql", history_tbl=history_tbl, staging_tbl=staging_tbl, details_tbl=details_tbl),
+            location=location,
         )
-        SELECT S.appid, S.enriched_at, S.content_hash, S.fetch_success_code, S.visible, S.name, S.is_free,
-            S.final_price_cents, S.original_price_cents, S.discount_pct, S.release_date,
-            S.is_coming_soon, S.is_early_access, S.review_count, S.review_pct, S.review_score,
-            S.tag_ids, S.tag_weights_json, S.steam_deck_compat, S.assets_last_modified_unix, S.short_description
-        FROM `{staging_tbl}` S
-        LEFT JOIN `{details_tbl}` T ON T.appid = S.appid
-        WHERE T.appid IS NULL OR T.content_hash IS DISTINCT FROM S.content_hash
-        """, location=location)
         h_job.result()
         history += int(h_job.dml_stats.inserted_row_count or 0)
 
-        upd_sql = ", ".join([f"{c} = S.{c}" for c in _PAYLOAD_COLS] + ["updated_at = S.enriched_at"])
-        ins_cols = ", ".join(["appid", *_PAYLOAD_COLS, "first_enriched_at", "updated_at"])
-        ins_vals = ", ".join(["S.appid", *[f"S.{c}" for c in _PAYLOAD_COLS], "S.enriched_at", "S.enriched_at"])
-        m_job = bq.query(f"""
-        MERGE `{details_tbl}` T USING `{staging_tbl}` S ON T.appid = S.appid
-        WHEN MATCHED THEN UPDATE SET {upd_sql}
-        WHEN NOT MATCHED THEN INSERT ({ins_cols}) VALUES ({ins_vals})
-        """, location=location)
+        m_job = bq.query(
+            load_sql("details_merge.sql", details_tbl=details_tbl, staging_tbl=staging_tbl),
+            location=location,
+        )
         m_job.result()
         inserted += int(m_job.dml_stats.inserted_row_count or 0)
         updated += int(m_job.dml_stats.updated_row_count or 0)
 
         c_job = bq.query(
-            f"UPDATE `{apps_tbl}` SET needs_detail_refresh = FALSE WHERE needs_detail_refresh = TRUE AND appid IN (SELECT appid FROM `{staging_tbl}`)",
+            load_sql("details_clear_flags.sql", apps_tbl=apps_tbl, staging_tbl=staging_tbl),
             location=location,
         )
         c_job.result()
@@ -447,10 +423,13 @@ def run_details_sync(
                 raw_tags = (http.get_json(GET_TAG_LIST_URL, params={"language": language}, include_key=True).get("response") or {}).get("tags") or []
                 tags = sorted({int(t["tagid"]): str(t.get("name") or "") for t in raw_tags}.items())
                 if tags:
-                    load_parquet(bq, f"{ds_id}.tags", pa.table(
-                        {"tag_id": [k for k, _ in tags], "name": [v for _, v in tags], "updated_at": [now_ts] * len(tags)},
-                        schema=_TAGS_SCHEMA,
-                    ), location=location)
+                    load_rows_parquet(
+                        bq,
+                        f"{ds_id}.tags",
+                        [{"tag_id": k, "name": v, "updated_at": now_ts} for k, v in tags],
+                        TAGS_BQ_SCHEMA,
+                        location=location,
+                    )
 
                 raw_cats = (http.get_json(GET_CATEGORIES_URL, params={"language": language}, include_key=False).get("response") or {}).get("categories") or []
                 cats = sorted({
@@ -458,34 +437,36 @@ def run_details_sync(
                     for c in raw_cats
                 }.items())
                 if cats:
-                    load_parquet(bq, f"{ds_id}.categories", pa.table(
-                        {
-                            "category_id": [k for k, _ in cats],
-                            "category_type": [v[0] for _, v in cats],
-                            "internal_name": [v[1] for _, v in cats],
-                            "display_name": [v[2] for _, v in cats],
-                            "updated_at": [now_ts] * len(cats),
-                        },
-                        schema=_CATEGORIES_SCHEMA,
-                    ), location=location)
+                    load_rows_parquet(
+                        bq,
+                        f"{ds_id}.categories",
+                        [
+                            {
+                                "category_id": k,
+                                "category_type": v[0],
+                                "internal_name": v[1],
+                                "display_name": v[2],
+                                "updated_at": now_ts,
+                            }
+                            for k, v in cats
+                        ],
+                        CATEGORIES_BQ_SCHEMA,
+                        location=location,
+                    )
 
             if explicit_appids is not None:
                 targets = list(dict.fromkeys(explicit_appids))[:limit]
             else:
                 q_params: list[bigquery.ScalarQueryParameter] = []
-                if refresh_stale_days is not None:
-                    sql = f"""
-                    SELECT A.appid FROM `{apps_tbl}` A LEFT JOIN `{details_tbl}` D ON D.appid = A.appid
-                    WHERE A.needs_detail_refresh = TRUE OR D.appid IS NULL
-                       OR D.updated_at < TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL @stale_days DAY)
-                    ORDER BY A.needs_detail_refresh DESC, A.appid ASC
-                    """
-                    q_params.append(bigquery.ScalarQueryParameter("stale_days", "INT64", int(refresh_stale_days)))
-                else:
-                    sql = f"SELECT appid FROM `{apps_tbl}` WHERE needs_detail_refresh = TRUE ORDER BY appid ASC"
+                limit_clause = ""
                 if limit is not None:
-                    sql += "\nLIMIT @limit"
+                    limit_clause = "LIMIT @limit"
                     q_params.append(bigquery.ScalarQueryParameter("limit", "INT64", int(limit)))
+                if refresh_stale_days is not None:
+                    q_params.append(bigquery.ScalarQueryParameter("stale_days", "INT64", int(refresh_stale_days)))
+                    sql = load_sql("details_pending_stale.sql", apps_tbl=apps_tbl, details_tbl=details_tbl, limit_clause=limit_clause)
+                else:
+                    sql = load_sql("details_pending.sql", apps_tbl=apps_tbl, limit_clause=limit_clause)
                 q_cfg = bigquery.QueryJobConfig(query_parameters=q_params) if q_params else None
                 targets = [int(r["appid"]) for r in bq.query(sql, job_config=q_cfg, location=location).result()]
 
