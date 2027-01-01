@@ -188,9 +188,6 @@ class PlayersClient:
         batch_size: int = MAX_SUMMARIES_PER_CALL,
     ) -> list[PlayerSummaryRecord]:
         """Fetch player profile summaries in batches of up to 100 Steam IDs per API call."""
-        if batch_size < 1 or batch_size > MAX_SUMMARIES_PER_CALL:
-            raise ValueError(f"batch_size must be between 1 and {MAX_SUMMARIES_PER_CALL}")
-
         unique_ids = list(dict.fromkeys(str(s).strip() for s in steamids if str(s).strip()))
         if not unique_ids:
             return []
@@ -227,9 +224,6 @@ class PlayersClient:
         which is mapped to `OwnedGamesResult(is_public=False, game_count=0, games=[])`.
         """
         sid = str(steamid).strip()
-        if not sid:
-            raise ValueError("steamid must be non-empty")
-
         params: dict[str, Any] = {
             "steamid": sid,
             "include_played_free_games": 1 if include_played_free_games else 0,
@@ -273,9 +267,6 @@ class PlayersClient:
         which is mapped to `FriendListResult(is_public=False, friends=[])`.
         """
         sid = str(steamid).strip()
-        if not sid:
-            raise ValueError("steamid must be non-empty")
-
         try:
             payload = self._http.get_json(
                 GET_FRIEND_LIST_URL,

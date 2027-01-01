@@ -257,10 +257,6 @@ def build_wishlist_state_merge_sql(
 
 
 def _profile_filter_clauses(profile_filter: str) -> list[str]:
-    if profile_filter not in VALID_PROFILE_FILTERS:
-        raise ValueError(
-            f"Unsupported profile_filter={profile_filter!r}; expected one of {sorted(VALID_PROFILE_FILTERS)}"
-        )
     if profile_filter == "confirmed_games_public":
         return ["is_profile_public = TRUE", "owned_games_public = TRUE"]
     if profile_filter == "public_profiles":
@@ -321,13 +317,10 @@ class BigQueryWishlistStore:
 
     def ensure_tables(self) -> None:
         """Create wishlist snapshot/log/staging tables and ensure `wishlist_synced_at` exists on `player_sync_state`."""
-        dataset_ref = bigquery.Dataset(self.dataset_id)
-        dataset_ref.location = self._location
-        self._client.create_dataset(dataset_ref, exists_ok=True)
-        if self.staging_dataset_id != self.dataset_id:
-            staging_dataset_ref = bigquery.Dataset(self.staging_dataset_id)
-            staging_dataset_ref.location = self._location
-            self._client.create_dataset(staging_dataset_ref, exists_ok=True)
+        for ds_id in (self.dataset_id, self.staging_dataset_id):
+            ds = bigquery.Dataset(ds_id)
+            ds.location = self._location
+            self._client.create_dataset(ds, exists_ok=True)
 
         snapshots_tbl = bigquery.Table(self.snapshots_table_id, schema=_SNAPSHOTS_BQ_SCHEMA)
         snapshots_tbl.time_partitioning = bigquery.TimePartitioning(
@@ -352,9 +345,8 @@ class BigQueryWishlistStore:
 
         # Guard against leftover partition expiration silently deleting historical snapshots.
         for t_id in (self.snapshots_table_id, self.sync_log_table_id):
-            live_tbl = self._client.get_table(t_id)
-            tp = getattr(live_tbl, "time_partitioning", None)
-            if tp is not None and getattr(tp, "expiration_ms", None) is not None:
+            tp = self._client.get_table(t_id).time_partitioning
+            if tp is not None and tp.expiration_ms is not None:
                 raise RuntimeError(
                     f"Table {t_id} has partition expiration_ms={tp.expiration_ms}! "
                     f"Run `ALTER TABLE `{t_id}` SET OPTIONS (partition_expiration_days = NULL)` "
@@ -381,11 +373,6 @@ class BigQueryWishlistStore:
         profile_filter: str = "public_profiles",
     ) -> list[str]:
         """Fetch due panel players in `[bucket_min, bucket_max]`: unsynced first, then stale public."""
-        if not (0 <= bucket_min <= bucket_max < NUM_STEAMID_BUCKETS):
-            raise ValueError(f"Bucket range must satisfy 0 <= bucket_min <= bucket_max < {NUM_STEAMID_BUCKETS}")
-        if refresh_stale_days < 1:
-            raise ValueError("refresh_stale_days must be >= 1")
-
         params: list[bigquery.ScalarQueryParameter] = [
             bigquery.ScalarQueryParameter("bucket_min", "INT64", int(bucket_min)),
             bigquery.ScalarQueryParameter("bucket_max", "INT64", int(bucket_max)),

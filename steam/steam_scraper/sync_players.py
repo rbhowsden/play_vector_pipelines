@@ -85,15 +85,6 @@ def sync_player_summaries(
     clock_fn: Callable[[], float] = time.monotonic,
 ) -> PlayersSyncResult:
     """Seed `player_sync_state` (optional) and batch-fetch player summaries (100/call)."""
-    if not (1 <= batch_size <= MAX_SUMMARIES_PER_CALL):
-        raise ValueError(f"batch_size must be between 1 and {MAX_SUMMARIES_PER_CALL}")
-    if flush_size < 1:
-        raise ValueError("flush_size must be >= 1")
-    if not dry_run and players_store is None:
-        raise ValueError("players_store is required unless dry_run=True")
-    if not seed_only and players_client is None:
-        raise ValueError("players_client is required unless seed_only=True")
-
     run_id = uuid.uuid4().hex[:12]
     started_at = now_fn()
     start_clock = clock_fn()

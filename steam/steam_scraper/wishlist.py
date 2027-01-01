@@ -99,9 +99,6 @@ class WishlistClient:
             so transient errors or soft-throttling are never misclassified as private.
         """
         sid = str(steamid).strip()
-        if not sid:
-            raise ValueError("steamid must be non-empty")
-
         payload, headers = self._http.get_json_with_headers(
             GET_WISHLIST_URL,
             params={"steamid": sid},

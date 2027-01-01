@@ -55,13 +55,13 @@ def run_details_sync(
     sync_mode = "STALE_REFRESH" if refresh_stale_days is not None else "INCREMENTAL"
 
     bq_details = BigQueryDetailsStore(
-        project_id=settings.gcp_project_id or "",
+        project_id=settings.gcp_project_id,
         dataset=settings.bq_dataset,
         staging_dataset=settings.bq_staging_dataset,
         location=settings.bq_location,
     )
     bq_runs = BigQueryRunLog(
-        project_id=settings.gcp_project_id or "",
+        project_id=settings.gcp_project_id,
         dataset=settings.bq_dataset,
         location=settings.bq_location,
     )
@@ -242,18 +242,14 @@ def main(argv: list[str] | None = None) -> int:
         format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
     )
-    try:
-        settings = Settings.from_env(env_file=args.env_file, require_bigquery=True)
-        run_details_sync(
-            settings,
-            limit=args.limit,
-            refresh_stale_days=args.refresh_stale_days,
-            explicit_appids=_parse_appids(args.appids),
-            skip_reference=args.skip_reference,
-        )
-    except Exception as exc:
-        logger.error("Aborted: %s", exc)
-        return 1
+    settings = Settings.from_env(env_file=args.env_file, require_bigquery=True)
+    run_details_sync(
+        settings,
+        limit=args.limit,
+        refresh_stale_days=args.refresh_stale_days,
+        explicit_appids=_parse_appids(args.appids),
+        skip_reference=args.skip_reference,
+    )
     return 0
 
 

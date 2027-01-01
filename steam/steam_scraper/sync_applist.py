@@ -26,13 +26,13 @@ def run_applist_sync(settings: Settings) -> MergeStats:
     started_at = datetime.now(timezone.utc)
 
     bq_store = BigQueryAppStore(
-        project_id=settings.gcp_project_id or "",
+        project_id=settings.gcp_project_id,
         dataset=settings.bq_dataset,
         staging_dataset=settings.bq_staging_dataset,
         location=settings.bq_location,
     )
     bq_runs = BigQueryRunLog(
-        project_id=settings.gcp_project_id or "",
+        project_id=settings.gcp_project_id,
         dataset=settings.bq_dataset,
         location=settings.bq_location,
     )
@@ -112,12 +112,8 @@ def main(argv: list[str] | None = None) -> int:
         datefmt="%Y-%m-%d %H:%M:%S",
     )
 
-    try:
-        settings = Settings.from_env(env_file=args.env_file, require_bigquery=True)
-        run_applist_sync(settings)
-    except Exception as exc:
-        logger.error("Aborted: %s", exc)
-        return 1
+    settings = Settings.from_env(env_file=args.env_file, require_bigquery=True)
+    run_applist_sync(settings)
     return 0
 
 

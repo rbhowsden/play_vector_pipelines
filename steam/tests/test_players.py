@@ -84,9 +84,6 @@ class TestPlayersClient(unittest.TestCase):
         self.assertEqual(first_call.kwargs["params"]["steamids"], "1,2")
         self.assertTrue(first_call.kwargs["include_key"])
 
-        with self.assertRaises(ValueError):
-            client.fetch_player_summaries(["1"], batch_size=101)
-
     def test_fetch_owned_games_public_private_and_empty(self) -> None:
         http = MagicMock()
         http.get_json.side_effect = [

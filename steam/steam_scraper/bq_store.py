@@ -196,13 +196,10 @@ class BigQueryAppStore:
 
     def ensure_tables(self) -> None:
         """Create the datasets and `apps` / `apps_history` tables if missing."""
-        dataset_ref = bigquery.Dataset(self.dataset_id)
-        dataset_ref.location = self._location
-        self._client.create_dataset(dataset_ref, exists_ok=True)
-        if self.staging_dataset_id != self.dataset_id:
-            staging_dataset_ref = bigquery.Dataset(self.staging_dataset_id)
-            staging_dataset_ref.location = self._location
-            self._client.create_dataset(staging_dataset_ref, exists_ok=True)
+        for ds_id in (self.dataset_id, self.staging_dataset_id):
+            ds = bigquery.Dataset(ds_id)
+            ds.location = self._location
+            self._client.create_dataset(ds, exists_ok=True)
 
         apps_table = bigquery.Table(self.apps_table_id, schema=_APPS_BQ_SCHEMA)
         apps_table.clustering_fields = ["appid"]
@@ -255,9 +252,8 @@ class BigQueryAppStore:
         merge_job = self._client.query(merge_sql, location=self._location)
         merge_job.result()
 
-        dml_stats = getattr(merge_job, "dml_stats", None)
-        inserted = int(getattr(dml_stats, "inserted_row_count", 0) or 0)
-        updated = int(getattr(dml_stats, "updated_row_count", 0) or 0)
+        inserted = int(merge_job.dml_stats.inserted_row_count or 0)
+        updated = int(merge_job.dml_stats.updated_row_count or 0)
         logger.info(
             "MERGE into %s complete: inserted=%d, updated=%d, history_events=%d",
             self.apps_table_id,

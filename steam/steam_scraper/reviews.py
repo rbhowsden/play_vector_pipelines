@@ -140,8 +140,6 @@ class ReviewsClient:
         purchase_type: int = PURCHASE_TYPE_ALL,
         include_key: bool = False,
     ) -> None:
-        if not (1 <= num_per_page <= 100):
-            raise ValueError("num_per_page must be between 1 and 100.")
         self._http = http_client
         self._languages = list(languages)
         self._num_per_page = num_per_page

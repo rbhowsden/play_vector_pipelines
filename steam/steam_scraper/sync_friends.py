@@ -89,13 +89,6 @@ def sync_player_friends(
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> FriendsSyncResult:
     """Fetch `GetFriendList` per player, flush to BigQuery, and probe scope on HTTP 429."""
-    if flush_players < 1:
-        raise ValueError("flush_players must be >= 1")
-    if flush_edges < 1:
-        raise ValueError("flush_edges must be >= 1")
-    if not dry_run and players_store is None:
-        raise ValueError("players_store is required unless dry_run=True")
-
     run_id = uuid.uuid4().hex[:12]
     started_at = now_fn()
     start_clock = clock_fn()
@@ -583,11 +576,7 @@ def main(argv: list[str] | None = None) -> int:
     default_env = Path(__file__).resolve().parents[1] / ".env"
     env_file = args.env_file if args.env_file is not None else (default_env if default_env.exists() else None)
 
-    try:
-        settings = Settings.from_env(env_file=env_file, require_bigquery=need_bq)
-    except Exception as exc:
-        logger.error("Configuration error: %s", exc)
-        return 2
+    settings = Settings.from_env(env_file=env_file, require_bigquery=need_bq)
 
     players_store: BigQueryPlayersStore | None = None
     run_log: BigQueryRunLog | None = None
@@ -613,31 +602,27 @@ def main(argv: list[str] | None = None) -> int:
         base_backoff_seconds=DEFAULT_BASE_BACKOFF_SECONDS,
     ) as http_client:
         players_client = PlayersClient(http_client)
-        try:
-            result = sync_player_friends(
-                players_client=players_client,
-                players_store=players_store,
-                run_log=run_log,
-                candidate_ids=explicit_ids,
-                limit=args.limit,
-                bucket=args.bucket,
-                bucket_min=args.bucket_min,
-                bucket_max=args.bucket_max,
-                active_days=args.active_days,
-                only_public_profiles=not args.include_private_profiles,
-                flush_players=args.flush_players,
-                flush_edges=args.flush_edges,
-                wave_size=args.wave_size,
-                max_calls=args.max_calls,
-                max_minutes=args.max_minutes,
-                cooldown_probe_seconds=args.cooldown_seconds,
-                max_cooldown_probes=args.max_cooldown_probes,
-                probe_owned_games=args.probe_owned_games,
-                dry_run=args.dry_run,
-            )
-        except Exception as exc:
-            logger.error("Player friends sync failed: %s", redact_secrets(str(exc), settings.steam_api_key))
-            return 1
+        result = sync_player_friends(
+            players_client=players_client,
+            players_store=players_store,
+            run_log=run_log,
+            candidate_ids=explicit_ids,
+            limit=args.limit,
+            bucket=args.bucket,
+            bucket_min=args.bucket_min,
+            bucket_max=args.bucket_max,
+            active_days=args.active_days,
+            only_public_profiles=not args.include_private_profiles,
+            flush_players=args.flush_players,
+            flush_edges=args.flush_edges,
+            wave_size=args.wave_size,
+            max_calls=args.max_calls,
+            max_minutes=args.max_minutes,
+            cooldown_probe_seconds=args.cooldown_seconds,
+            max_cooldown_probes=args.max_cooldown_probes,
+            probe_owned_games=args.probe_owned_games,
+            dry_run=args.dry_run,
+        )
 
     pub_pct = (100.0 * result.public_players / result.players_processed) if result.players_processed else 0.0
     logger.info(

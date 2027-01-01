@@ -492,13 +492,10 @@ class BigQueryDetailsStore:
 
     def ensure_tables(self) -> None:
         """Create reference, details, staging, and partitioned history tables if missing."""
-        dataset_ref = bigquery.Dataset(self.dataset_id)
-        dataset_ref.location = self._location
-        self._client.create_dataset(dataset_ref, exists_ok=True)
-        if self.staging_dataset_id != self.dataset_id:
-            staging_dataset_ref = bigquery.Dataset(self.staging_dataset_id)
-            staging_dataset_ref.location = self._location
-            self._client.create_dataset(staging_dataset_ref, exists_ok=True)
+        for ds_id in (self.dataset_id, self.staging_dataset_id):
+            ds = bigquery.Dataset(ds_id)
+            ds.location = self._location
+            self._client.create_dataset(ds, exists_ok=True)
 
         self._client.create_table(
             bigquery.Table(self.tags_table_id, schema=_TAGS_BQ_SCHEMA),
@@ -638,27 +635,24 @@ class BigQueryDetailsStore:
             location=self._location,
         )
         history_job.result()
-        history_stats = getattr(history_job, "dml_stats", None)
-        history_inserted = int(getattr(history_stats, "inserted_row_count", 0) or 0)
+        history_inserted = int(history_job.dml_stats.inserted_row_count or 0)
 
-        # 2. MERGE latest state into steam_app_details.
+        # 2. MERGE latest state into app_details.
         merge_job = self._client.query(
             build_details_merge_sql(self.details_table_id, self.details_staging_table_id),
             location=self._location,
         )
         merge_job.result()
-        merge_stats = getattr(merge_job, "dml_stats", None)
-        details_inserted = int(getattr(merge_stats, "inserted_row_count", 0) or 0)
-        details_updated = int(getattr(merge_stats, "updated_row_count", 0) or 0)
+        details_inserted = int(merge_job.dml_stats.inserted_row_count or 0)
+        details_updated = int(merge_job.dml_stats.updated_row_count or 0)
 
-        # 3. Clear needs_detail_refresh flags on steam_apps for this flushed chunk.
+        # 3. Clear needs_detail_refresh flags on apps for this flushed chunk.
         clear_job = self._client.query(
             build_clear_refresh_flags_sql(self.apps_table_id, self.details_staging_table_id),
             location=self._location,
         )
         clear_job.result()
-        clear_stats = getattr(clear_job, "dml_stats", None)
-        flags_cleared = int(getattr(clear_stats, "updated_row_count", 0) or 0)
+        flags_cleared = int(clear_job.dml_stats.updated_row_count or 0)
 
         logger.info(
             "Flushed chunk: details_inserted=%d details_updated=%d history_inserted=%d flags_cleared=%d",

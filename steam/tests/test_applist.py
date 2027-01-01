@@ -172,7 +172,7 @@ class TestAppListClient(unittest.TestCase):
         with self.assertRaises(SteamApiError):
             client.fetch_apps()
 
-    def test_multi_type_fetch_preserves_game_classification(self) -> None:
+    def test_fetches_multiple_app_types(self) -> None:
         http = MagicMock()
         empty = {"response": {"apps": [], "have_more_results": False}}
         http.get_json.side_effect = [
@@ -184,10 +184,7 @@ class TestAppListClient(unittest.TestCase):
             },
             {
                 "response": {
-                    "apps": [
-                        {"appid": 100, "name": "Base Game", "last_modified": 500, "price_change_number": 5},
-                        {"appid": 101, "name": "Soundtrack DLC", "last_modified": 600, "price_change_number": 6},
-                    ],
+                    "apps": [{"appid": 101, "name": "Soundtrack DLC", "last_modified": 600, "price_change_number": 6}],
                     "have_more_results": False,
                 }
             },

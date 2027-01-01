@@ -285,17 +285,6 @@ def sync_player_wishlists(
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> WishlistSyncResult:
     """Fetch keyless `GetWishlist/v1` with staircase ramping & backoff and persist to BigQuery."""
-    if mode not in {"panel", "sweep", "both"}:
-        raise ValueError(f"Unsupported mode: {mode!r} (expected 'panel', 'sweep', or 'both').")
-    if profile_filter not in VALID_PROFILE_FILTERS:
-        raise ValueError(
-            f"Unsupported profile_filter={profile_filter!r} (expected one of {sorted(VALID_PROFILE_FILTERS)})."
-        )
-    if flush_players < 1 or flush_rows < 1:
-        raise ValueError("flush_players and flush_rows must be >= 1")
-    if not dry_run and wishlist_store is None:
-        raise ValueError("wishlist_store is required unless dry_run=True")
-
     run_id = uuid.uuid4().hex[:12]
     started_at = now_fn()
     start_clock = clock_fn()

@@ -96,13 +96,6 @@ def sync_player_owned_games(
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> OwnedGamesSyncResult:
     """Fetch `GetOwnedGames` for panel/sweep players and persist dated BigQuery snapshots."""
-    if mode not in {"panel", "sweep", "both"}:
-        raise ValueError(f"Unsupported mode: {mode!r} (expected 'panel', 'sweep', or 'both').")
-    if flush_players < 1 or flush_rows < 1:
-        raise ValueError("flush_players and flush_rows must be >= 1")
-    if not dry_run and owned_store is None:
-        raise ValueError("owned_store is required unless dry_run=True")
-
     run_id = uuid.uuid4().hex[:12]
     started_at = now_fn()
     start_clock = clock_fn()

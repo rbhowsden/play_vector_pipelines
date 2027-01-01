@@ -53,41 +53,37 @@ def main(argv: list[str] | None = None) -> int:
         datefmt="%Y-%m-%d %H:%M:%S",
     )
 
-    try:
-        settings = Settings.from_env(env_file=args.env_file, require_bigquery=True)
+    settings = Settings.from_env(env_file=args.env_file, require_bigquery=True)
 
-        if not args.skip_applist:
-            logger.info("=== Step 1/2: Syncing Full Steam App List ===")
-            applist_res = run_applist_sync(settings)
-            logger.info(
-                "Step 1 complete: inserted=%d updated=%d history=%d",
-                applist_res.inserted,
-                applist_res.updated,
-                applist_res.history_inserted,
-            )
+    if not args.skip_applist:
+        logger.info("=== Step 1/2: Syncing Full Steam App List ===")
+        applist_res = run_applist_sync(settings)
+        logger.info(
+            "Step 1 complete: inserted=%d updated=%d history=%d",
+            applist_res.inserted,
+            applist_res.updated,
+            applist_res.history_inserted,
+        )
 
-        if not args.skip_details:
-            logger.info("=== Step 2/2: Enriching Steam Game Metadata & History ===")
-            stale_days = args.refresh_stale_days if args.refresh_stale_days and args.refresh_stale_days > 0 else None
-            details_res = run_details_sync(
-                settings,
-                limit=args.details_limit,
-                refresh_stale_days=stale_days,
-            )
-            logger.info(
-                "Step 2 complete: targeted=%d fetched=%d inserted=%d updated=%d history=%d cleared=%d",
-                details_res.apps_targeted,
-                details_res.apps_fetched,
-                details_res.details_inserted,
-                details_res.details_updated,
-                details_res.history_inserted,
-                details_res.flags_cleared,
-            )
+    if not args.skip_details:
+        logger.info("=== Step 2/2: Enriching Steam Game Metadata & History ===")
+        stale_days = args.refresh_stale_days if args.refresh_stale_days and args.refresh_stale_days > 0 else None
+        details_res = run_details_sync(
+            settings,
+            limit=args.details_limit,
+            refresh_stale_days=stale_days,
+        )
+        logger.info(
+            "Step 2 complete: targeted=%d fetched=%d inserted=%d updated=%d history=%d cleared=%d",
+            details_res.apps_targeted,
+            details_res.apps_fetched,
+            details_res.details_inserted,
+            details_res.details_updated,
+            details_res.history_inserted,
+            details_res.flags_cleared,
+        )
 
-        logger.info("Daily pipeline completed successfully.")
-    except Exception as exc:
-        logger.error("Daily pipeline failed: %s", exc)
-        return 1
+    logger.info("Daily pipeline completed successfully.")
     return 0
 
 

@@ -17,7 +17,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .bq_reviews_store import AppReviewSyncState, BigQueryReviewsStore, ReviewsFlushStats
-from .bq_runs import BigQueryRunLog, PipelineRunRecord
+from .bq_runs import BigQueryRunLog, PipelineRunRecord, ensure_utc
 from .config import Settings
 from .http_client import SteamHttpClient, redact_secrets
 from .reviews import FILTER_UPDATED, ReviewRecord, ReviewsClient
@@ -122,13 +122,6 @@ class _ProgressReporter:
         )
 
 
-def _utc_now(now_fn: Callable[[], datetime]) -> datetime:
-    dt = now_fn()
-    if dt.tzinfo is None:
-        return dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
-
-
 def run_reviews_sync(
     settings: Settings,
     *,
@@ -154,16 +147,9 @@ def run_reviews_sync(
     clock_fn: Callable[[], float] = time.monotonic,
 ) -> ReviewsSyncResult:
     """Run Track A (incremental), Track B (backfill), or both within call/time budgets."""
-    if mode not in {"incremental", "backfill", "both"}:
-        raise ValueError(f"Unsupported mode: {mode!r} (expected 'incremental', 'backfill', or 'both').")
-    if dry_run and not explicit_appids:
-        raise ValueError("--dry-run requires --appids (e.g. --appids 1145360).")
     effective_flush_size = flush_size if flush_size is not None else settings.reviews_flush_size
-    if effective_flush_size < 1:
-        raise ValueError("--flush-size must be >= 1.")
-
     run_id = uuid.uuid4().hex
-    started_at = _utc_now(now_fn)
+    started_at = ensure_utc(now_fn())
     budget = _Budget(max_calls=max_calls, max_minutes=max_minutes, clock_fn=clock_fn)
     progress = _ProgressReporter(
         interval_seconds=progress_interval_seconds,
@@ -178,13 +164,13 @@ def run_reviews_sync(
 
     if not dry_run:
         bq_reviews = reviews_store or BigQueryReviewsStore(
-            project_id=settings.gcp_project_id or "",
+            project_id=settings.gcp_project_id,
             dataset=settings.bq_dataset,
             staging_dataset=settings.bq_staging_dataset,
             location=settings.bq_location,
         )
         bq_runs = runs_store or BigQueryRunLog(
-            project_id=settings.gcp_project_id or "",
+            project_id=settings.gcp_project_id,
             dataset=settings.bq_dataset,
             location=settings.bq_location,
         )
@@ -284,7 +270,7 @@ def run_reviews_sync(
                         inc_new_buffer,
                         inc_edits_buffer,
                         inc_dirty_states,
-                        scraped_at=_utc_now(now_fn),
+                        scraped_at=ensure_utc(now_fn()),
                         skip_metrics=skip_metrics,
                     )
                 )
@@ -348,7 +334,7 @@ def run_reviews_sync(
                                 inc_edits_buffer.append(rec)
                         state.high_watermark_updated_unix = newest_ts
                         state.last_synced_catalog_review_count = state.catalog_review_count
-                        state.last_incremental_at = _utc_now(now_fn)
+                        state.last_incremental_at = ensure_utc(now_fn())
                         inc_dirty_states.append(state)
 
                     if (
@@ -391,7 +377,7 @@ def run_reviews_sync(
                     bq_reviews.flush_backfill_chunk(
                         bf_buffer,
                         bf_dirty_states,
-                        scraped_at=_utc_now(now_fn),
+                        scraped_at=ensure_utc(now_fn()),
                         skip_metrics=skip_metrics,
                     )
                 )
@@ -489,7 +475,7 @@ def run_reviews_sync(
                                 apps_touched += 1
                                 bf_dirty_states.append(state)
                             progressed_this_wave = True
-                            now_ts = _utc_now(now_fn)
+                            now_ts = ensure_utc(now_fn())
 
                             if page.reviews:
                                 if is_first_ever and pages_this_app == 1:
@@ -578,7 +564,7 @@ def run_reviews_sync(
             )
 
         if not dry_run and bq_runs is not None:
-            finished_at = _utc_now(now_fn)
+            finished_at = ensure_utc(now_fn())
             bq_runs.record_run(
                 PipelineRunRecord(
                     run_id=run_id,
@@ -633,7 +619,7 @@ def run_reviews_sync(
                         pipeline_name=PIPELINE_NAME,
                         sync_mode=mode.upper(),
                         started_at=started_at,
-                        finished_at=_utc_now(now_fn),
+                        finished_at=ensure_utc(now_fn()),
                         status="FAILED",
                         records_fetched=reviews_fetched,
                         records_inserted=reviews_inserted,
@@ -759,32 +745,28 @@ def main(argv: list[str] | None = None) -> int:
         datefmt="%Y-%m-%d %H:%M:%S",
     )
 
-    try:
-        settings = Settings.from_env(
-            env_file=args.env_file,
-            require_bigquery=not args.dry_run,
-        )
-        run_reviews_sync(
-            settings,
-            mode=args.mode,
-            max_calls=args.max_calls,
-            max_minutes=args.max_minutes,
-            max_pages_per_app=args.max_pages_per_app,
-            target_pages_per_app=args.target_pages_per_app,
-            flush_size=args.flush_size,
-            progress_interval_seconds=args.progress_interval_seconds,
-            app_limit=args.app_limit,
-            min_reviews=args.min_reviews,
-            max_reviews=args.max_reviews,
-            order=args.order,
-            explicit_appids=_parse_appids(args.appids),
-            skip_state_seed=args.skip_state_seed,
-            skip_metrics=args.skip_metrics,
-            dry_run=args.dry_run,
-        )
-    except Exception as exc:
-        logger.error("Aborted: %s", exc)
-        return 1
+    settings = Settings.from_env(
+        env_file=args.env_file,
+        require_bigquery=not args.dry_run,
+    )
+    run_reviews_sync(
+        settings,
+        mode=args.mode,
+        max_calls=args.max_calls,
+        max_minutes=args.max_minutes,
+        max_pages_per_app=args.max_pages_per_app,
+        target_pages_per_app=args.target_pages_per_app,
+        flush_size=args.flush_size,
+        progress_interval_seconds=args.progress_interval_seconds,
+        app_limit=args.app_limit,
+        min_reviews=args.min_reviews,
+        max_reviews=args.max_reviews,
+        order=args.order,
+        explicit_appids=_parse_appids(args.appids),
+        skip_state_seed=args.skip_state_seed,
+        skip_metrics=args.skip_metrics,
+        dry_run=args.dry_run,
+    )
     return 0
 
 

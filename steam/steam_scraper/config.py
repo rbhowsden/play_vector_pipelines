@@ -27,18 +27,6 @@ class Settings:
     reviews_flush_size: int = 100000
     reviews_overlap_seconds: int = 300
 
-    @property
-    def bq_dataset_id(self) -> str:
-        if not self.gcp_project_id:
-            raise ValueError("GCP_PROJECT_ID is required for BigQuery operations.")
-        return f"{self.gcp_project_id}.{self.bq_dataset}"
-
-    @property
-    def bq_staging_dataset_id(self) -> str:
-        if not self.gcp_project_id:
-            raise ValueError("GCP_PROJECT_ID is required for BigQuery operations.")
-        return f"{self.gcp_project_id}.{self.bq_staging_dataset}"
-
     @classmethod
     def from_env(
         cls,
@@ -61,47 +49,20 @@ class Settings:
 
         gcp_project_id = os.getenv("GCP_PROJECT_ID", "").strip() or None
         if require_bigquery and not gcp_project_id:
-            raise ValueError(
-                "GCP_PROJECT_ID is required unless running with --dry-run."
-            )
-
-        bq_dataset = os.getenv("BQ_DATASET", "steam").strip() or "steam"
-        bq_staging_dataset = os.getenv("BQ_STAGING_DATASET", "steam_staging").strip() or "steam_staging"
-        bq_location = os.getenv("BQ_LOCATION", "US").strip()
-        request_interval = float(os.getenv("STEAM_REQUEST_INTERVAL_SECONDS", "1.0"))
-        details_batch_size = int(os.getenv("STEAM_DETAILS_BATCH_SIZE", "100"))
-        details_flush_size = int(os.getenv("STEAM_DETAILS_FLUSH_SIZE", "2500"))
-        details_language = os.getenv("STEAM_LANGUAGE", "english").strip() or "english"
-        details_country_code = os.getenv("STEAM_COUNTRY_CODE", "US").strip() or "US"
-        reviews_interval = float(os.getenv("STEAM_REVIEWS_INTERVAL_SECONDS", "0.5"))
-        reviews_flush_size = int(os.getenv("STEAM_REVIEWS_FLUSH_SIZE", "100000"))
-        reviews_overlap_seconds = int(os.getenv("STEAM_REVIEWS_OVERLAP_SECONDS", "300"))
-
-        if not (1 <= details_batch_size <= 200):
-            raise ValueError("STEAM_DETAILS_BATCH_SIZE must be between 1 and 200.")
-        if details_flush_size < 1:
-            raise ValueError("STEAM_DETAILS_FLUSH_SIZE must be >= 1.")
-        if request_interval < 0:
-            raise ValueError("STEAM_REQUEST_INTERVAL_SECONDS must be >= 0.")
-        if reviews_interval < 0:
-            raise ValueError("STEAM_REVIEWS_INTERVAL_SECONDS must be >= 0.")
-        if reviews_flush_size < 1:
-            raise ValueError("STEAM_REVIEWS_FLUSH_SIZE must be >= 1.")
-        if reviews_overlap_seconds < 0:
-            raise ValueError("STEAM_REVIEWS_OVERLAP_SECONDS must be >= 0.")
+            raise ValueError("GCP_PROJECT_ID is required.")
 
         return cls(
             steam_api_key=steam_api_key,
             gcp_project_id=gcp_project_id,
-            bq_dataset=bq_dataset,
-            bq_staging_dataset=bq_staging_dataset,
-            bq_location=bq_location,
-            request_interval_seconds=request_interval,
-            details_batch_size=details_batch_size,
-            details_flush_size=details_flush_size,
-            details_language=details_language,
-            details_country_code=details_country_code,
-            reviews_interval_seconds=reviews_interval,
-            reviews_flush_size=reviews_flush_size,
-            reviews_overlap_seconds=reviews_overlap_seconds,
+            bq_dataset=os.getenv("BQ_DATASET", "steam").strip() or "steam",
+            bq_staging_dataset=os.getenv("BQ_STAGING_DATASET", "steam_staging").strip() or "steam_staging",
+            bq_location=os.getenv("BQ_LOCATION", "US").strip(),
+            request_interval_seconds=float(os.getenv("STEAM_REQUEST_INTERVAL_SECONDS", "1.0")),
+            details_batch_size=int(os.getenv("STEAM_DETAILS_BATCH_SIZE", "100")),
+            details_flush_size=int(os.getenv("STEAM_DETAILS_FLUSH_SIZE", "2500")),
+            details_language=os.getenv("STEAM_LANGUAGE", "english").strip() or "english",
+            details_country_code=os.getenv("STEAM_COUNTRY_CODE", "US").strip() or "US",
+            reviews_interval_seconds=float(os.getenv("STEAM_REVIEWS_INTERVAL_SECONDS", "0.5")),
+            reviews_flush_size=int(os.getenv("STEAM_REVIEWS_FLUSH_SIZE", "100000")),
+            reviews_overlap_seconds=int(os.getenv("STEAM_REVIEWS_OVERLAP_SECONDS", "300")),
         )

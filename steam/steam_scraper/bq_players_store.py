@@ -891,13 +891,10 @@ class BigQueryPlayersStore:
 
     def ensure_tables(self) -> None:
         """Create dataset and all player-related tables with `steamid_bucket` range partitioning."""
-        dataset_ref = bigquery.Dataset(self.dataset_id)
-        dataset_ref.location = self.location
-        self._client.create_dataset(dataset_ref, exists_ok=True)
-        if self.staging_dataset_id != self.dataset_id:
-            staging_dataset_ref = bigquery.Dataset(self.staging_dataset_id)
-            staging_dataset_ref.location = self.location
-            self._client.create_dataset(staging_dataset_ref, exists_ok=True)
+        for ds_id in (self.dataset_id, self.staging_dataset_id):
+            ds = bigquery.Dataset(ds_id)
+            ds.location = self.location
+            self._client.create_dataset(ds, exists_ok=True)
 
         sync_state_table = bigquery.Table(
             self.sync_state_table_id,

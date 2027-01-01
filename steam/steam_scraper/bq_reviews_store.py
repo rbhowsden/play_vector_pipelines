@@ -598,13 +598,10 @@ class BigQueryReviewsStore:
 
     def ensure_tables(self, *, skip_metrics: bool = False) -> None:
         """Create reviews, metrics, staging, and sync-state tables if missing."""
-        dataset_ref = bigquery.Dataset(self.dataset_id)
-        dataset_ref.location = self._location
-        self._client.create_dataset(dataset_ref, exists_ok=True)
-        if self.staging_dataset_id != self.dataset_id:
-            staging_dataset_ref = bigquery.Dataset(self.staging_dataset_id)
-            staging_dataset_ref.location = self._location
-            self._client.create_dataset(staging_dataset_ref, exists_ok=True)
+        for ds_id in (self.dataset_id, self.staging_dataset_id):
+            ds = bigquery.Dataset(ds_id)
+            ds.location = self._location
+            self._client.create_dataset(ds, exists_ok=True)
 
         # YEAR partitioning keeps ~17 partitions across Steam's history (vs ~200 monthly),
         # staying well under BigQuery's 30,000/day column-partition modification quota.
@@ -657,9 +654,8 @@ class BigQueryReviewsStore:
         if not skip_metrics:
             tables_to_check.append(self.metrics_table_id)
         for t_id in tables_to_check:
-            live_tbl = self._client.get_table(t_id)
-            tp = getattr(live_tbl, "time_partitioning", None)
-            if tp is not None and getattr(tp, "expiration_ms", None) is not None:
+            tp = self._client.get_table(t_id).time_partitioning
+            if tp is not None and tp.expiration_ms is not None:
                 raise RuntimeError(
                     f"Table {t_id} has partition expiration_ms={tp.expiration_ms}! "
                     f"Run `ALTER TABLE `{t_id}` SET OPTIONS (partition_expiration_days = NULL)` "
