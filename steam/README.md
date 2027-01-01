@@ -5,8 +5,8 @@ Clean, daily-cadence pipeline for syncing the full Steam game catalog, store met
 ## Pipeline Stages (`run_daily_pipeline.py`)
 
 1. **App ID Discovery (`IStoreService/GetAppList/v1`)**
-   * Always pulls the full Steam catalog (~5 calls/day) so both `last_modified` and `price_change_number` updates (including sales/discounts) are caught every day.
-   * Loads Parquet into `{BQ_STAGING_DATASET}.apps_staging` and runs an idempotent `MERGE` into `apps`, flagging new/modified apps with `needs_detail_refresh = TRUE`.
+   * Always pulls the full Steam catalog across all 5 types (`games`, `dlc`, `software`, `videos`, `hardware` — ~10 calls/day) so both `last_modified` and `price_change_number` updates (including sales/discounts) are caught every day.
+   * Loads Parquet into `{BQ_STAGING_DATASET}.apps_staging`, logs 1 row per field change (`new_app`, `name`, `app_type`, `last_modified`, `price_change_number`) into `apps_history`, and runs an idempotent `MERGE` into `apps`, flagging new/modified apps with `needs_detail_refresh = TRUE`.
 2. **Reference Lookups (`GetTagList` & `GetStoreCategories`)**
    * Refreshes `tags` (~446 tags) and `categories` (~72 categories) in 2 API calls.
 3. **Chunked Metadata & Change History (`IStoreBrowseService/GetItems/v1`)**
@@ -18,7 +18,8 @@ Clean, daily-cadence pipeline for syncing the full Steam game catalog, store met
 
 | Table | Partition / Cluster | Purpose |
 | :--- | :--- | :--- |
-| `apps` | Clustered by `appid` | Master App ID registry with `first_seen_at`, `last_synced_at`, and `needs_detail_refresh`. |
+| `apps` | Clustered by `appid` | Current-state App ID registry with `app_type`, `last_modified`, `price_change_number`, `first_seen_at`, `updated_at`, and `needs_detail_refresh`. |
+| `apps_history` | Partitioned by `observed_dt`, clustered by `appid, change_type` | Append-only per-field change log (`observed_dt`, `appid`, `change_type`, `old_value`, `new_value`). |
 | `tags` | — | Tag ID → tag name lookup table. |
 | `categories` | — | Store category ID → display name lookup table. |
 | `app_details` | Clustered by `appid` | Latest full store metadata per app (descriptions, weighted tags, prices, release dates, review stats, pre-resolved cover/screenshot/trailer CDN URLs, `raw_json`). |

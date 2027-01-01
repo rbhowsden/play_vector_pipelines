@@ -21,6 +21,7 @@ from .applist import AppRecord
 logger = logging.getLogger(__name__)
 
 APPS_TABLE_NAME = "apps"
+APPS_HISTORY_TABLE_NAME = "apps_history"
 STAGING_TABLE_NAME = "apps_staging"
 RUNS_TABLE_NAME = "pipeline_runs"
 
@@ -30,7 +31,6 @@ _STAGING_ARROW_SCHEMA = pa.schema(
         pa.field("name", pa.string(), nullable=True),
         pa.field("app_type", pa.string(), nullable=False),
         pa.field("last_modified", pa.timestamp("us", tz="UTC"), nullable=True),
-        pa.field("last_modified_unix", pa.int64(), nullable=False),
         pa.field("price_change_number", pa.int64(), nullable=False),
         pa.field("synced_at", pa.timestamp("us", tz="UTC"), nullable=False),
     ]
@@ -58,11 +58,18 @@ _APPS_BQ_SCHEMA = [
     bigquery.SchemaField("name", "STRING", mode="NULLABLE"),
     bigquery.SchemaField("app_type", "STRING", mode="REQUIRED"),
     bigquery.SchemaField("last_modified", "TIMESTAMP", mode="NULLABLE"),
-    bigquery.SchemaField("last_modified_unix", "INT64", mode="REQUIRED"),
     bigquery.SchemaField("price_change_number", "INT64", mode="REQUIRED"),
     bigquery.SchemaField("first_seen_at", "TIMESTAMP", mode="REQUIRED"),
-    bigquery.SchemaField("last_synced_at", "TIMESTAMP", mode="REQUIRED"),
+    bigquery.SchemaField("updated_at", "TIMESTAMP", mode="REQUIRED"),
     bigquery.SchemaField("needs_detail_refresh", "BOOL", mode="REQUIRED"),
+]
+
+_APPS_HISTORY_BQ_SCHEMA = [
+    bigquery.SchemaField("observed_dt", "DATE", mode="REQUIRED"),
+    bigquery.SchemaField("appid", "INT64", mode="REQUIRED"),
+    bigquery.SchemaField("change_type", "STRING", mode="REQUIRED"),
+    bigquery.SchemaField("old_value", "STRING", mode="NULLABLE"),
+    bigquery.SchemaField("new_value", "STRING", mode="NULLABLE"),
 ]
 
 _STAGING_BQ_SCHEMA = [
@@ -70,7 +77,6 @@ _STAGING_BQ_SCHEMA = [
     bigquery.SchemaField("name", "STRING", mode="NULLABLE"),
     bigquery.SchemaField("app_type", "STRING", mode="REQUIRED"),
     bigquery.SchemaField("last_modified", "TIMESTAMP", mode="NULLABLE"),
-    bigquery.SchemaField("last_modified_unix", "INT64", mode="REQUIRED"),
     bigquery.SchemaField("price_change_number", "INT64", mode="REQUIRED"),
     bigquery.SchemaField("synced_at", "TIMESTAMP", mode="REQUIRED"),
 ]
@@ -93,10 +99,11 @@ _RUNS_BQ_SCHEMA = [
 
 @dataclass(frozen=True)
 class MergeStats:
-    """Row counts reported by a BigQuery MERGE statement."""
+    """Row counts reported by an apps history insert + BigQuery MERGE."""
 
     inserted: int
     updated: int
+    history_inserted: int = 0
 
 
 @dataclass(frozen=True)
@@ -132,7 +139,6 @@ def apps_to_arrow_table(apps: Sequence[AppRecord], synced_at: datetime) -> pa.Ta
             "name": [a.name for a in apps],
             "app_type": [a.app_type for a in apps],
             "last_modified": last_modified_ts,
-            "last_modified_unix": [a.last_modified_unix for a in apps],
             "price_change_number": [a.price_change_number for a in apps],
             "synced_at": [synced_utc] * len(apps),
         },
@@ -174,6 +180,81 @@ def _ensure_utc(dt: datetime) -> datetime:
     return dt.astimezone(timezone.utc)
 
 
+def build_apps_history_insert_sql(
+    history_table_id: str,
+    target_table_id: str,
+    staging_table_id: str,
+) -> str:
+    """Build SQL that logs 1 row per changed field (or `new_app`) into `apps_history`."""
+    return f"""
+    INSERT INTO `{history_table_id}` (
+        observed_dt,
+        appid,
+        change_type,
+        old_value,
+        new_value
+    )
+    WITH diffs AS (
+        SELECT
+            DATE(S.synced_at) AS observed_dt,
+            S.appid,
+            CASE
+                WHEN T.appid IS NULL THEN [
+                    STRUCT(
+                        'new_app' AS change_type,
+                        CAST(NULL AS STRING) AS old_value,
+                        S.name AS new_value
+                    )
+                ]
+                ELSE ARRAY(
+                    SELECT AS STRUCT change_type, old_value, new_value
+                    FROM UNNEST([
+                        IF(
+                            T.name IS DISTINCT FROM S.name,
+                            STRUCT('name' AS change_type, T.name AS old_value, S.name AS new_value),
+                            NULL
+                        ),
+                        IF(
+                            T.app_type IS DISTINCT FROM S.app_type,
+                            STRUCT('app_type' AS change_type, T.app_type AS old_value, S.app_type AS new_value),
+                            NULL
+                        ),
+                        IF(
+                            T.last_modified IS DISTINCT FROM S.last_modified,
+                            STRUCT(
+                                'last_modified' AS change_type,
+                                FORMAT_TIMESTAMP('%Y-%m-%dT%H:%M:%SZ', T.last_modified) AS old_value,
+                                FORMAT_TIMESTAMP('%Y-%m-%dT%H:%M:%SZ', S.last_modified) AS new_value
+                            ),
+                            NULL
+                        ),
+                        IF(
+                            T.price_change_number IS DISTINCT FROM S.price_change_number,
+                            STRUCT(
+                                'price_change_number' AS change_type,
+                                CAST(T.price_change_number AS STRING) AS old_value,
+                                CAST(S.price_change_number AS STRING) AS new_value
+                            ),
+                            NULL
+                        )
+                    ])
+                    WHERE change_type IS NOT NULL
+                )
+            END AS changes
+        FROM `{staging_table_id}` AS S
+        LEFT JOIN `{target_table_id}` AS T
+          ON T.appid = S.appid
+    )
+    SELECT
+        d.observed_dt,
+        d.appid,
+        c.change_type,
+        c.old_value,
+        c.new_value
+    FROM diffs AS d, UNNEST(d.changes) AS c
+    """
+
+
 def build_merge_sql(target_table_id: str, staging_table_id: str) -> str:
     """Build the idempotent MERGE SQL that inserts new apps and flags changed apps for detail refresh."""
     return f"""
@@ -183,16 +264,15 @@ def build_merge_sql(target_table_id: str, staging_table_id: str) -> str:
     WHEN MATCHED AND (
         T.name IS DISTINCT FROM S.name
         OR T.app_type IS DISTINCT FROM S.app_type
-        OR T.last_modified_unix IS DISTINCT FROM S.last_modified_unix
+        OR T.last_modified IS DISTINCT FROM S.last_modified
         OR T.price_change_number IS DISTINCT FROM S.price_change_number
     ) THEN
         UPDATE SET
             name = S.name,
             app_type = S.app_type,
             last_modified = S.last_modified,
-            last_modified_unix = S.last_modified_unix,
             price_change_number = S.price_change_number,
-            last_synced_at = S.synced_at,
+            updated_at = S.synced_at,
             needs_detail_refresh = TRUE
     WHEN NOT MATCHED THEN
         INSERT (
@@ -200,10 +280,9 @@ def build_merge_sql(target_table_id: str, staging_table_id: str) -> str:
             name,
             app_type,
             last_modified,
-            last_modified_unix,
             price_change_number,
             first_seen_at,
-            last_synced_at,
+            updated_at,
             needs_detail_refresh
         )
         VALUES (
@@ -211,7 +290,6 @@ def build_merge_sql(target_table_id: str, staging_table_id: str) -> str:
             S.name,
             S.app_type,
             S.last_modified,
-            S.last_modified_unix,
             S.price_change_number,
             S.synced_at,
             S.synced_at,
@@ -251,6 +329,10 @@ class BigQueryAppStore:
         return f"{self.dataset_id}.{APPS_TABLE_NAME}"
 
     @property
+    def apps_history_table_id(self) -> str:
+        return f"{self.dataset_id}.{APPS_HISTORY_TABLE_NAME}"
+
+    @property
     def staging_table_id(self) -> str:
         return f"{self.staging_dataset_id}.{STAGING_TABLE_NAME}"
 
@@ -271,6 +353,14 @@ class BigQueryAppStore:
         apps_table = bigquery.Table(self.apps_table_id, schema=_APPS_BQ_SCHEMA)
         apps_table.clustering_fields = ["appid"]
         self._client.create_table(apps_table, exists_ok=True)
+
+        apps_history_table = bigquery.Table(self.apps_history_table_id, schema=_APPS_HISTORY_BQ_SCHEMA)
+        apps_history_table.time_partitioning = bigquery.TimePartitioning(
+            type_=bigquery.TimePartitioningType.DAY,
+            field="observed_dt",
+        )
+        apps_history_table.clustering_fields = ["appid", "change_type"]
+        self._client.create_table(apps_history_table, exists_ok=True)
 
         staging_table = bigquery.Table(self.staging_table_id, schema=_STAGING_BQ_SCHEMA)
         self._client.create_table(staging_table, exists_ok=True)
@@ -307,6 +397,16 @@ class BigQueryAppStore:
         )
         load_job.result()
 
+        # Log per-field changes into apps_history BEFORE updating apps.
+        history_sql = build_apps_history_insert_sql(
+            self.apps_history_table_id,
+            self.apps_table_id,
+            self.staging_table_id,
+        )
+        history_job = self._client.query(history_sql, location=self._location)
+        history_job.result()
+        history_inserted = int(history_job.num_dml_affected_rows or 0)
+
         merge_sql = build_merge_sql(self.apps_table_id, self.staging_table_id)
         merge_job = self._client.query(merge_sql, location=self._location)
         merge_job.result()
@@ -315,12 +415,17 @@ class BigQueryAppStore:
         inserted = int(getattr(dml_stats, "inserted_row_count", 0) or 0)
         updated = int(getattr(dml_stats, "updated_row_count", 0) or 0)
         logger.info(
-            "MERGE into %s complete: inserted=%d, updated=%d",
+            "MERGE into %s complete: inserted=%d, updated=%d, history_events=%d",
             self.apps_table_id,
             inserted,
             updated,
+            history_inserted,
         )
-        return MergeStats(inserted=inserted, updated=updated)
+        return MergeStats(
+            inserted=inserted,
+            updated=updated,
+            history_inserted=history_inserted,
+        )
 
     def record_run(self, record: PipelineRunRecord) -> None:
         """Append a run audit/watermark row via free Parquet batch load (no streaming buffer)."""

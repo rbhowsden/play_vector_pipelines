@@ -16,9 +16,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from steam_scraper.applist import AppRecord
 from steam_scraper.bq_store import (
+    BigQueryAppStore,
     MergeStats,
     PipelineRunRecord,
     apps_to_arrow_table,
+    build_apps_history_insert_sql,
     build_merge_sql,
     run_record_to_arrow_table,
 )
@@ -60,6 +62,7 @@ class TestBigQuerySerialization(unittest.TestCase):
         self.assertEqual(restored.column("appid").to_pylist(), [1145360, 999])
         self.assertIsNotNone(restored.column("last_modified").to_pylist()[0])
         self.assertIsNone(restored.column("last_modified").to_pylist()[1])
+        self.assertNotIn("last_modified_unix", restored.column_names)
 
     def test_run_record_to_arrow_table_handles_nulls(self) -> None:
         now = datetime(2026, 12, 11, 12, 0, 0, tzinfo=timezone.utc)
@@ -88,9 +91,33 @@ class TestBigQuerySerialization(unittest.TestCase):
 
     def test_merge_sql_flags_needs_detail_refresh_on_change_and_insert(self) -> None:
         sql = build_merge_sql("proj.steam.apps", "proj.steam_staging.apps_staging")
-        self.assertIn("IS DISTINCT FROM", sql)
+        self.assertIn("T.last_modified IS DISTINCT FROM S.last_modified", sql)
+        self.assertIn("updated_at = S.synced_at", sql)
+        self.assertNotIn("last_modified_unix", sql)
+        self.assertNotIn("last_synced_at", sql)
         self.assertIn("needs_detail_refresh = TRUE", sql)
         self.assertIn("MERGE `proj.steam.apps` AS T", sql)
+
+    def test_apps_history_sql_logs_one_row_per_changed_field_with_date(self) -> None:
+        sql = build_apps_history_insert_sql(
+            "proj.steam.apps_history",
+            "proj.steam.apps",
+            "proj.steam_staging.apps_staging",
+        )
+        self.assertIn("INSERT INTO `proj.steam.apps_history`", sql)
+        self.assertIn("DATE(S.synced_at) AS observed_dt", sql)
+        for change_type in ("'new_app'", "'name'", "'app_type'", "'last_modified'", "'price_change_number'"):
+            self.assertIn(change_type, sql)
+
+    def test_ensure_tables_creates_apps_history_partitioned_by_observed_dt(self) -> None:
+        mock_bq = MagicMock()
+        store = BigQueryAppStore(project_id="p", dataset="steam", client=mock_bq)
+        store.ensure_tables()
+        created = {call.args[0].table_id: call.args[0] for call in mock_bq.create_table.call_args_list}
+        self.assertEqual(created["apps_history"].dataset_id, "steam")
+        self.assertEqual(created["apps_history"].time_partitioning.field, "observed_dt")
+        self.assertEqual(created["apps_history"].clustering_fields, ["appid", "change_type"])
+        self.assertEqual(created["apps_staging"].dataset_id, "steam_staging")
 
 
 class TestSyncOrchestration(unittest.TestCase):

@@ -37,6 +37,7 @@ class SyncResult:
     apps_fetched: int
     apps_inserted: int
     apps_updated: int
+    history_inserted: int
     dry_run: bool
 
 
@@ -130,11 +131,12 @@ def run_applist_sync(
                 apps_fetched=len(apps),
                 apps_inserted=0,
                 apps_updated=0,
+                history_inserted=0,
                 dry_run=True,
             )
 
         assert bq_store is not None
-        merge_stats = bq_store.upsert_apps(apps, synced_at=started_at) if apps else MergeStats(0, 0)
+        merge_stats = bq_store.upsert_apps(apps, synced_at=started_at) if apps else MergeStats(0, 0, 0)
         finished_at = now_fn()
 
         bq_store.record_run(
@@ -155,12 +157,13 @@ def run_applist_sync(
         )
 
         logger.info(
-            "Sync SUCCESS run_id=%s mode=%s fetched=%d inserted=%d updated=%d",
+            "Sync SUCCESS run_id=%s mode=%s fetched=%d inserted=%d updated=%d history=%d",
             run_id,
             sync_mode,
             len(apps),
             merge_stats.inserted,
             merge_stats.updated,
+            merge_stats.history_inserted,
         )
         return SyncResult(
             run_id=run_id,
@@ -168,6 +171,7 @@ def run_applist_sync(
             apps_fetched=len(apps),
             apps_inserted=merge_stats.inserted,
             apps_updated=merge_stats.updated,
+            history_inserted=merge_stats.history_inserted,
             dry_run=False,
         )
 

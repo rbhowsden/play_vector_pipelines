@@ -36,10 +36,10 @@ class AppListFilters:
     """Catalog type flags passed to `IStoreService/GetAppList/v1`."""
 
     include_games: bool = True
-    include_dlc: bool = False
-    include_software: bool = False
-    include_videos: bool = False
-    include_hardware: bool = False
+    include_dlc: bool = True
+    include_software: bool = True
+    include_videos: bool = True
+    include_hardware: bool = True
 
     def enabled_types(self) -> list[str]:
         types: list[str] = []

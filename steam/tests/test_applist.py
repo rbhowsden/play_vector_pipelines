@@ -136,7 +136,16 @@ class TestAppListClient(unittest.TestCase):
         ]
 
         client = AppListClient(http)
-        apps = client.fetch_apps(max_results=2)
+        apps = client.fetch_apps(
+            filters=AppListFilters(
+                include_games=True,
+                include_dlc=False,
+                include_software=False,
+                include_videos=False,
+                include_hardware=False,
+            ),
+            max_results=2,
+        )
 
         self.assertEqual([a.appid for a in apps], [10, 20, 30])
         self.assertEqual(apps[1].name, "TFC Updated")
@@ -169,7 +178,15 @@ class TestAppListClient(unittest.TestCase):
         ]
         client = AppListClient(http)
         with self.assertRaises(SteamApiError):
-            client.fetch_apps()
+            client.fetch_apps(
+                filters=AppListFilters(
+                    include_games=True,
+                    include_dlc=False,
+                    include_software=False,
+                    include_videos=False,
+                    include_hardware=False,
+                )
+            )
 
     def test_multi_type_fetch_preserves_game_classification(self) -> None:
         http = MagicMock()
@@ -191,7 +208,15 @@ class TestAppListClient(unittest.TestCase):
             },
         ]
         client = AppListClient(http)
-        apps = client.fetch_apps(filters=AppListFilters(include_games=True, include_dlc=True))
+        apps = client.fetch_apps(
+            filters=AppListFilters(
+                include_games=True,
+                include_dlc=True,
+                include_software=False,
+                include_videos=False,
+                include_hardware=False,
+            )
+        )
         self.assertEqual([(a.appid, a.app_type) for a in apps], [(100, "game"), (101, "dlc")])
 
 
