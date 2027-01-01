@@ -300,6 +300,7 @@ _PLAYER_SYNC_STATE_BQ_SCHEMA = [
     bigquery.SchemaField("summary_synced_at", "TIMESTAMP", mode="NULLABLE"),
     bigquery.SchemaField("owned_games_synced_at", "TIMESTAMP", mode="NULLABLE"),
     bigquery.SchemaField("friends_synced_at", "TIMESTAMP", mode="NULLABLE"),
+    bigquery.SchemaField("wishlist_synced_at", "TIMESTAMP", mode="NULLABLE"),
     bigquery.SchemaField("first_seen_at", "TIMESTAMP", mode="REQUIRED"),
     bigquery.SchemaField("updated_at", "TIMESTAMP", mode="REQUIRED"),
 ]

@@ -386,6 +386,7 @@ class BigQueryOwnedGamesStore:
         where_clauses = [
             "steamid_bucket BETWEEN @bucket_min AND @bucket_max",
             "is_profile_public = TRUE",
+            "(owned_games_public IS NULL OR owned_games_public = TRUE)",
             f"({enrollment_clause} OR {revisit_clause})",
         ]
 
@@ -411,6 +412,7 @@ class BigQueryOwnedGamesStore:
         """Fetch unsynced public players outside the panel for one-time background sweep."""
         where_clauses = [
             "is_profile_public = TRUE",
+            "(owned_games_public IS NULL OR owned_games_public = TRUE)",
             "owned_games_synced_at IS NULL",
         ]
         params: list[bigquery.ScalarQueryParameter] = [

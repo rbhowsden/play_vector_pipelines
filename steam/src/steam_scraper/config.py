@@ -51,6 +51,7 @@ class Settings:
         *,
         env_file: Path | str | None = None,
         require_bigquery: bool = True,
+        require_steam_api_key: bool = True,
     ) -> Settings:
         """Load settings from `.env` (if present) and environment variables."""
         if env_file is not None:
@@ -59,7 +60,7 @@ class Settings:
             load_dotenv(override=False)
 
         steam_api_key = os.getenv("STEAM_API_KEY", "").strip()
-        if not steam_api_key:
+        if require_steam_api_key and not steam_api_key:
             raise ValueError(
                 "STEAM_API_KEY is required. Set it in your environment or in a local .env file."
             )

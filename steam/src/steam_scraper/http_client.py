@@ -38,7 +38,7 @@ class SteamHttpClient:
 
     def __init__(
         self,
-        api_key: str,
+        api_key: str | None = None,
         *,
         min_interval_seconds: float = 1.0,
         adaptive_pacing: bool = True,
@@ -47,6 +47,8 @@ class SteamHttpClient:
         soft_backoff_step_seconds: float = 0.25,
         recovery_streak: int = 25,
         recovery_factor: float = 0.90,
+        jitter_fraction: float = 0.0,
+        retry_on_429: bool = True,
         timeout_seconds: float = 30.0,
         max_retries: int = 5,
         base_backoff_seconds: float = 2.0,
@@ -54,7 +56,7 @@ class SteamHttpClient:
         sleep_fn: Callable[[float], None] = time.sleep,
         clock_fn: Callable[[], float] = time.monotonic,
     ) -> None:
-        self._api_key = api_key
+        self._api_key = api_key or ""
         self._min_interval = min_interval_seconds
         self._current_interval = min_interval_seconds
         self._adaptive_pacing = adaptive_pacing
@@ -63,6 +65,8 @@ class SteamHttpClient:
         self._soft_backoff_step = soft_backoff_step_seconds
         self._recovery_streak = recovery_streak
         self._recovery_factor = recovery_factor
+        self._jitter_fraction = max(0.0, min(0.5, jitter_fraction))
+        self._retry_on_429 = retry_on_429
         self._consecutive_ok = 0
         self._timeout = timeout_seconds
         self._max_retries = max_retries
@@ -77,6 +81,12 @@ class SteamHttpClient:
     @property
     def current_interval_seconds(self) -> float:
         return self._current_interval
+
+    def set_interval(self, interval_seconds: float) -> None:
+        """Explicitly set the pacing interval (used by staircase / external controllers)."""
+        clamped = max(0.0, min(self._max_interval, round(float(interval_seconds), 3)))
+        self._current_interval = clamped
+        self._consecutive_ok = 0
 
     def _on_rate_limited(self, *, attempt: int) -> None:
         if not self._adaptive_pacing:
@@ -123,8 +133,12 @@ class SteamHttpClient:
     def _pace(self) -> None:
         if self._current_interval <= 0 or self._last_request_at is None:
             return
+        target = self._current_interval
+        if self._jitter_fraction > 0:
+            delta = target * self._jitter_fraction
+            target = max(0.0, target + random.uniform(-delta, delta))
         elapsed = self._clock() - self._last_request_at
-        remaining = self._current_interval - elapsed
+        remaining = target - elapsed
         if remaining > 0:
             self._sleep(remaining)
 
@@ -148,8 +162,21 @@ class SteamHttpClient:
         include_key: bool = True,
     ) -> dict[str, Any]:
         """Perform a GET request and return the parsed JSON payload."""
+        data, _ = self.get_json_with_headers(url, params=params, include_key=include_key)
+        return data
+
+    def get_json_with_headers(
+        self,
+        url: str,
+        params: dict[str, Any] | None = None,
+        *,
+        include_key: bool = True,
+    ) -> tuple[dict[str, Any], dict[str, str]]:
+        """Perform a GET request and return `(parsed_json, response_headers)`."""
         query = dict(params or {})
         if include_key:
+            if not self._api_key:
+                raise SteamApiError("STEAM_API_KEY is required when include_key=True.")
             query["key"] = self._api_key
 
         last_error: Exception | None = None
@@ -192,13 +219,20 @@ class SteamHttpClient:
                     )
                 if attempt == 0:
                     self._on_clean_success()
-                return data
+                headers = {str(k): str(v) for k, v in resp.headers.items()}
+                return data, headers
 
             if resp.status_code == 429:
                 self._on_rate_limited(attempt=attempt)
                 if attempt == 0:
                     safe_headers = redact_secrets(str(dict(resp.headers)), self._api_key)
                     logger.warning("Steam API HTTP 429 headers from %s: %s", url, safe_headers)
+                if not self._retry_on_429:
+                    snippet = redact_secrets(resp.text[:300].strip(), self._api_key)
+                    raise SteamApiError(
+                        f"Steam API returned HTTP 429 from {url}: {snippet}",
+                        status_code=429,
+                    )
 
             if resp.status_code in _RETRYABLE_STATUS_CODES and attempt < self._max_retries:
                 delay = self._backoff_seconds(attempt, resp.headers.get("Retry-After"))
