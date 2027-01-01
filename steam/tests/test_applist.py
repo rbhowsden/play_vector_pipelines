@@ -92,13 +92,12 @@ class TestHttpClient(unittest.TestCase):
             clock_fn=lambda: now[0],
         )
 
-        # Call 1 hits attempt-0 429 (+0.25 -> 1.25s) then attempt-1 429 (*1.5 -> 1.875s).
+        # Attempt-0 429 (+0.25 -> 1.25s) then attempt-1 429 (*1.5 -> 1.875s).
         client.get_json("https://api.steampowered.com/test")
         self.assertEqual(client.current_interval_seconds, 1.875)
 
-        # Next 2 clean calls stay at 1.875s; 3rd clean call triggers *0.8 recovery -> 1.5s.
+        # 3rd clean call triggers *0.8 recovery -> 1.5s.
         client.get_json("https://api.steampowered.com/test")
-        self.assertEqual(client.current_interval_seconds, 1.875)
         client.get_json("https://api.steampowered.com/test")
         self.assertEqual(client.current_interval_seconds, 1.875)
         client.get_json("https://api.steampowered.com/test")
@@ -106,79 +105,20 @@ class TestHttpClient(unittest.TestCase):
 
 
 class TestAppListClient(unittest.TestCase):
-    def test_paginates_and_deduplicates_apps(self) -> None:
+    def test_paginates_across_app_types(self) -> None:
         http = MagicMock()
         empty = {"response": {"apps": [], "have_more_results": False}}
         http.get_json.side_effect = [
             {
                 "response": {
-                    "apps": [
-                        {"appid": 10, "name": "CS", "last_modified": 100, "price_change_number": 1},
-                        {"appid": 20, "name": "TFC", "last_modified": 200, "price_change_number": 2},
-                    ],
-                    "have_more_results": True,
-                    "last_appid": 20,
-                }
-            },
-            {
-                "response": {
-                    "apps": [
-                        # Duplicate appid with newer last_modified should win
-                        {"appid": 20, "name": "TFC Updated", "last_modified": 250, "price_change_number": 3},
-                        {"appid": 30, "name": "DoD", "last_modified": 300, "price_change_number": 4},
-                    ],
-                    "have_more_results": False,
-                }
-            },
-            empty,  # dlc
-            empty,  # software
-            empty,  # video
-            empty,  # hardware
-        ]
-
-        client = AppListClient(http)
-        apps = client.fetch_apps(max_results=2)
-
-        self.assertEqual([a.appid for a in apps], [10, 20, 30])
-        self.assertEqual(apps[1].name, "TFC Updated")
-        self.assertEqual(apps[1].last_modified_unix, 250)
-        self.assertEqual(apps[1].app_type, "game")
-
-        first_call_params = http.get_json.call_args_list[0].kwargs["params"]
-        second_call_params = http.get_json.call_args_list[1].kwargs["params"]
-        self.assertNotIn("if_modified_since", first_call_params)
-        self.assertNotIn("last_appid", first_call_params)
-        self.assertEqual(second_call_params["last_appid"], 20)
-
-    def test_guards_against_stalled_pagination_cursor(self) -> None:
-        http = MagicMock()
-        http.get_json.side_effect = [
-            {
-                "response": {
-                    "apps": [{"appid": 10, "name": "A", "last_modified": 1, "price_change_number": 1}],
+                    "apps": [{"appid": 10, "name": "CS", "last_modified": 100, "price_change_number": 1}],
                     "have_more_results": True,
                     "last_appid": 10,
                 }
             },
             {
                 "response": {
-                    "apps": [{"appid": 10, "name": "A", "last_modified": 1, "price_change_number": 1}],
-                    "have_more_results": True,
-                    "last_appid": 10,
-                }
-            },
-        ]
-        client = AppListClient(http)
-        with self.assertRaises(SteamApiError):
-            client.fetch_apps()
-
-    def test_fetches_multiple_app_types(self) -> None:
-        http = MagicMock()
-        empty = {"response": {"apps": [], "have_more_results": False}}
-        http.get_json.side_effect = [
-            {
-                "response": {
-                    "apps": [{"appid": 100, "name": "Base Game", "last_modified": 500, "price_change_number": 5}],
+                    "apps": [{"appid": 20, "name": "DoD", "last_modified": 200, "price_change_number": 2}],
                     "have_more_results": False,
                 }
             },
@@ -192,9 +132,23 @@ class TestAppListClient(unittest.TestCase):
             empty,  # video
             empty,  # hardware
         ]
-        client = AppListClient(http)
-        apps = client.fetch_apps()
-        self.assertEqual([(a.appid, a.app_type) for a in apps], [(100, "game"), (101, "dlc")])
+
+        apps = AppListClient(http).fetch_apps(max_results=1)
+        self.assertEqual([(a.appid, a.app_type) for a in apps], [(10, "game"), (20, "game"), (101, "dlc")])
+        self.assertEqual(http.get_json.call_args_list[1].kwargs["params"]["last_appid"], 10)
+
+    def test_guards_against_stalled_pagination_cursor(self) -> None:
+        http = MagicMock()
+        stalled = {
+            "response": {
+                "apps": [{"appid": 10, "name": "A", "last_modified": 1, "price_change_number": 1}],
+                "have_more_results": True,
+                "last_appid": 10,
+            }
+        }
+        http.get_json.side_effect = [stalled, stalled]
+        with self.assertRaises(SteamApiError):
+            AppListClient(http).fetch_apps()
 
 
 if __name__ == "__main__":

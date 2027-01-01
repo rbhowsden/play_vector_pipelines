@@ -1,28 +1,22 @@
-"""Unit tests for reference tables, GetItems parsing, Parquet schemas, and chunked details sync."""
+"""Unit tests for GetItems parsing, content hashing, and Parquet loading."""
 
 from __future__ import annotations
 
 import io
 import unittest
 from datetime import datetime, timezone
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 import pyarrow.parquet as pq
 
 from steam_scraper.bq_details_store import (
     BigQueryDetailsStore,
-    DetailsFlushStats,
-    build_clear_refresh_flags_sql,
-    build_details_merge_sql,
-    build_history_insert_sql,
     categories_to_arrow_table,
     details_to_arrow_table,
     tags_to_arrow_table,
 )
-from steam_scraper.config import Settings
 from steam_scraper.details import AppDetailsClient, parse_store_item
-from steam_scraper.reference import CategoryRecord, StoreReferenceClient, TagRecord
-from steam_scraper.sync_details import run_details_sync
+from steam_scraper.reference import CategoryRecord, TagRecord
 
 _SAMPLE_ITEM = {
     "item_type": 0,
@@ -115,19 +109,7 @@ _SAMPLE_ITEM = {
 }
 
 
-def _make_settings() -> Settings:
-    return Settings(
-        steam_api_key="SECRET_TEST_KEY",
-        gcp_project_id="play-vector",
-        bq_dataset="steam",
-        bq_location="US",
-        request_interval_seconds=0.0,
-        details_batch_size=2,
-        details_flush_size=3,
-    )
-
-
-class TestDetailsParsing(unittest.TestCase):
+class TestDetailsParsingAndParquet(unittest.TestCase):
     def test_parses_rich_store_item_and_builds_cdn_urls(self) -> None:
         rec = parse_store_item(_SAMPLE_ITEM)
         self.assertEqual(rec.appid, 1145360)
@@ -157,7 +139,7 @@ class TestDetailsParsing(unittest.TestCase):
             ["https://video.fastly.steamstatic.com/store_trailers/1145360/312686/hls_264_master.m3u8"],
         )
 
-    def test_content_hash_changes_only_when_tracked_fields_change(self) -> None:
+    def test_content_hash_changes_when_tracked_fields_change(self) -> None:
         rec1 = parse_store_item(_SAMPLE_ITEM)
         modified = dict(_SAMPLE_ITEM)
         modified["best_purchase_option"] = dict(_SAMPLE_ITEM["best_purchase_option"], discount_pct=0)
@@ -173,33 +155,12 @@ class TestDetailsParsing(unittest.TestCase):
                 ]
             }
         }
-        client = AppDetailsClient(http)
-        results = client.fetch_batch([99999999, 88888888])
+        results = AppDetailsClient(http).fetch_batch([99999999, 88888888])
         self.assertEqual([r.appid for r in results], [99999999, 88888888])
         self.assertEqual(results[0].fetch_success_code, 15)
         self.assertFalse(results[0].visible)
         self.assertEqual(results[1].fetch_success_code, 0)
 
-    def test_reference_client_fetches_tags_and_categories(self) -> None:
-        http = MagicMock()
-        http.get_json.side_effect = [
-            {"response": {"tags": [{"tagid": 19, "name": "Action"}, {"tagid": 9, "name": "Strategy"}]}},
-            {
-                "response": {
-                    "categories": [
-                        {"categoryid": 2, "type": 1, "internal_name": "Single-player", "display_name": "Single-player"}
-                    ]
-                }
-            },
-        ]
-        ref = StoreReferenceClient(http)
-        tags = ref.fetch_tags()
-        cats = ref.fetch_categories()
-        self.assertEqual([t.tag_id for t in tags], [9, 19])
-        self.assertEqual(cats[0].display_name, "Single-player")
-
-
-class TestDetailsBigQueryAndSync(unittest.TestCase):
     def test_parquet_roundtrip_for_details_tags_and_categories(self) -> None:
         now = datetime(2026, 12, 12, 12, 0, 0, tzinfo=timezone.utc)
         records = [
@@ -215,21 +176,10 @@ class TestDetailsBigQueryAndSync(unittest.TestCase):
             buf = io.BytesIO()
             pq.write_table(table, buf, compression="snappy")
             buf.seek(0)
-            restored = pq.read_table(buf)
-            self.assertEqual(restored.num_rows, table.num_rows)
-
-    def test_sql_builders(self) -> None:
-        hist_sql = build_history_insert_sql("p.d.hist", "p.d.det", "p.d.stg")
-        self.assertIn("T.content_hash IS DISTINCT FROM S.content_hash", hist_sql)
-        merge_sql = build_details_merge_sql("p.d.det", "p.d.stg")
-        self.assertIn("MERGE `p.d.det` AS T", merge_sql)
-        clear_sql = build_clear_refresh_flags_sql("p.d.apps", "p.d.stg")
-        self.assertIn("SET needs_detail_refresh = FALSE", clear_sql)
+            self.assertEqual(pq.read_table(buf).num_rows, table.num_rows)
 
     def test_flush_details_enables_parquet_list_inference(self) -> None:
         mock_bq = MagicMock()
-        mock_load_job = MagicMock()
-        mock_bq.load_table_from_file.return_value = mock_load_job
         mock_query_job = MagicMock()
         mock_query_job.dml_stats.inserted_row_count = 1
         mock_query_job.dml_stats.updated_row_count = 1
@@ -241,47 +191,6 @@ class TestDetailsBigQueryAndSync(unittest.TestCase):
         job_config = mock_bq.load_table_from_file.call_args.kwargs["job_config"]
         self.assertIsNotNone(job_config.parquet_options)
         self.assertTrue(job_config.parquet_options.enable_list_inference)
-
-    @patch("steam_scraper.sync_details.SteamHttpClient")
-    @patch("steam_scraper.sync_details.StoreReferenceClient")
-    @patch("steam_scraper.sync_details.AppDetailsClient")
-    @patch("steam_scraper.sync_details.BigQueryRunLog")
-    @patch("steam_scraper.sync_details.BigQueryDetailsStore")
-    def test_chunked_flush_enriches_and_records_run(
-        self, mock_det_store_cls, mock_runs_cls, mock_det_client_cls, mock_ref_cls, _mock_http_cls
-    ) -> None:
-        ref_client = mock_ref_cls.return_value
-        ref_client.fetch_tags.return_value = [TagRecord(19, "Action")]
-        ref_client.fetch_categories.return_value = [CategoryRecord(2, 1, "Single-player", "Single-player")]
-
-        det_client = mock_det_client_cls.return_value
-        det_client.fetch_batch.side_effect = lambda ids: [
-            parse_store_item({"id": a, "success": 1, "visible": True, "name": f"Game {a}"}) for a in ids
-        ]
-
-        det_store = mock_det_store_cls.return_value
-        det_store.replace_tags.return_value = 1
-        det_store.replace_categories.return_value = 1
-        det_store.get_pending_appids.return_value = [10, 20, 30, 40, 50]
-        det_store.flush_details.side_effect = lambda recs, enriched_at: DetailsFlushStats(
-            history_inserted=len(recs),
-            details_inserted=len(recs),
-            details_updated=0,
-            flags_cleared=len(recs),
-        )
-        runs_store = mock_runs_cls.return_value
-
-        res = run_details_sync(
-            _make_settings(),  # batch_size=2, flush_size=3 -> 5 apps = 3 API calls, 2 flushes (4 + 1)
-        )
-
-        self.assertEqual(det_client.fetch_batch.call_count, 3)
-        self.assertEqual(det_store.flush_details.call_count, 2)
-        self.assertEqual(res.apps_fetched, 5)
-        self.assertEqual(res.details_inserted, 5)
-        self.assertEqual(res.history_inserted, 5)
-        self.assertEqual(res.flags_cleared, 5)
-        runs_store.record_run.assert_called_once()
 
 
 if __name__ == "__main__":

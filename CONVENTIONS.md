@@ -26,3 +26,7 @@ Lean does **not** mean fragile. Always keep:
 - Inner `try/except` around `FAILED` audit logging so a BigQuery outage never hides the real root-cause error.
 - Stalled-cursor guards on paginated API loops.
 - Clean `Ctrl+C` buffer flushing on long-running scrapers.
+
+## 5. Tests
+- **Test behavior that can actually break in production:** Steam API parsing & quirk handling (privacy flags, `X-eresult`, UTF-16 surrogates, out-of-range timestamps, cursor termination), deduplication, Parquet serialization roundtrips, and real operational guardrails (secret redaction, 429 pacing/cooldown recovery, partition-expiration rejection, `enable_list_inference`, zero-scan incremental appends, `Ctrl+C` flush without double-flushing on error).
+- **Skip low-signal mock tests:** Do not write SQL-substring grep tests (`assertIn("MERGE ...", sql)`), `ensure_tables` DDL mock tests, or "mock called mock" wiring tests that only restate the implementation.

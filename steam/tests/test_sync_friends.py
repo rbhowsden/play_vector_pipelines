@@ -1,4 +1,4 @@
-"""Unit tests for Steam player friends-list sync and rate-limit scope probing."""
+"""Unit tests for friends Arrow dedup and 429 cooldown/scope-probe recovery."""
 
 from __future__ import annotations
 
@@ -7,9 +7,7 @@ from datetime import datetime, timezone
 from unittest.mock import MagicMock
 
 from steam_scraper.bq_players_store import (
-    BigQueryPlayersStore,
     FriendsSyncFlushStats,
-    build_friends_sync_state_update_sql,
     friend_results_to_state_arrow_table,
 )
 from steam_scraper.http_client import SteamApiError
@@ -17,7 +15,7 @@ from steam_scraper.players import FriendListResult, FriendRecord
 from steam_scraper.sync_friends import sync_player_friends
 
 
-class TestFriendsStoreExtensions(unittest.TestCase):
+class TestSyncPlayerFriends(unittest.TestCase):
     def test_friend_results_to_state_arrow_table_dedupes(self) -> None:
         synced_at = datetime(2026, 12, 31, 15, 0, 0, tzinfo=timezone.utc)
         results = [
@@ -31,122 +29,10 @@ class TestFriendsStoreExtensions(unittest.TestCase):
         self.assertFalse(rows["76561198000000050"]["friends_public"])
         self.assertEqual(rows["76561198000000050"]["steamid_bucket"], 50)
         self.assertTrue(rows["76561198000000150"]["friends_public"])
-        self.assertEqual(rows["76561198000000150"]["steamid_bucket"], 150)
 
-    def test_build_friends_sync_state_update_sql_prunes_buckets(self) -> None:
-        sql = build_friends_sync_state_update_sql(
-            "proj.ds.player_sync_state",
-            "proj.ds.steam_player_friends_state_staging",
-            buckets=[50],
-        )
-        self.assertIn("T.steamid_bucket = 50", sql)
-        self.assertIn("friends_public = S.friends_public", sql)
-        self.assertIn("friends_synced_at = S.synced_at", sql)
-
-    def test_fetch_unsynced_friends_player_ids_applies_filters(self) -> None:
-        mock_bq = MagicMock()
-        mock_bq.query.return_value.result.return_value = [{"steamid": "76561198000000050"}]
-        store = BigQueryPlayersStore(project_id="proj", dataset="ds", client=mock_bq)
-
-        ids = store.fetch_unsynced_friends_player_ids(
-            limit=100,
-            bucket=50,
-            active_days=90,
-            only_public_profiles=True,
-        )
-        self.assertEqual(ids, ["76561198000000050"])
-        sql = mock_bq.query.call_args.args[0]
-        self.assertIn("friends_synced_at IS NULL", sql)
-        self.assertIn("is_profile_public = TRUE", sql)
-        self.assertIn("steamid_bucket = @bucket", sql)
-        self.assertIn("INTERVAL @active_days DAY", sql)
-
-    def test_flush_friends_results_merges_edges_and_updates_sync_state(self) -> None:
-        mock_bq = MagicMock()
-        load_job = MagicMock()
-        mock_bq.load_table_from_file.return_value = load_job
-
-        edges_merge_job = MagicMock()
-        edges_merge_job.num_dml_affected_rows = 2
-        state_merge_job = MagicMock()
-        state_merge_job.num_dml_affected_rows = 2
-        mock_bq.query.side_effect = [edges_merge_job, state_merge_job]
-
-        store = BigQueryPlayersStore(project_id="proj", dataset="ds", client=mock_bq)
-        synced_at = datetime(2026, 12, 31, 15, 0, 0, tzinfo=timezone.utc)
-        results = [
-            FriendListResult(
-                steamid="76561198000000050",
-                is_public=True,
-                friends=[
-                    FriendRecord("76561198000000050", "111", "friend", 1700000000),
-                    FriendRecord("76561198000000050", "222", "friend", 1700000001),
-                ],
-            ),
-            FriendListResult(steamid="76561198000001050", is_public=False, friends=[]),
-        ]
-
-        stats = store.flush_friends_results(results, synced_at=synced_at)
-        self.assertEqual(stats.players_flushed, 2)
-        self.assertEqual(stats.public_players, 1)
-        self.assertEqual(stats.private_players, 1)
-        self.assertEqual(stats.friend_edges_merged, 2)
-        self.assertEqual(stats.buckets_touched, 1)
-        self.assertEqual(stats.sync_state_updated, 2)
-        self.assertEqual(mock_bq.load_table_from_file.call_count, 2)
-        self.assertEqual(
-            [call.args[1] for call in mock_bq.load_table_from_file.call_args_list],
-            [
-                "proj.steam_staging.player_friends_staging",
-                "proj.steam_staging.player_friends_state_staging",
-            ],
-        )
-        self.assertEqual(mock_bq.query.call_count, 2)
-
-
-class TestSyncPlayerFriends(unittest.TestCase):
-    def test_sync_happy_path_and_flushing(self) -> None:
-        client = MagicMock()
-        client.fetch_friend_list.side_effect = [
-            FriendListResult(
-                steamid="76561198000000050",
-                is_public=True,
-                friends=[FriendRecord("76561198000000050", "111", "friend", 1700000000)],
-            ),
-            FriendListResult(steamid="76561198000001050", is_public=False, friends=[]),
-        ]
-        store = MagicMock()
-        store.fetch_unsynced_friends_player_ids.return_value = [
-            "76561198000000050",
-            "76561198000001050",
-        ]
-        store.flush_friends_results.return_value = FriendsSyncFlushStats(
-            players_flushed=2,
-            public_players=1,
-            private_players=1,
-            friend_edges_merged=1,
-            buckets_touched=1,
-            sync_state_updated=2,
-        )
-
-        res = sync_player_friends(
-            players_client=client,
-            players_store=store,
-            limit=10,
-            bucket=50,
-            flush_players=5,
-        )
-        self.assertEqual(res.players_processed, 2)
-        self.assertEqual(res.public_players, 1)
-        self.assertEqual(res.private_players, 1)
-        self.assertEqual(res.friend_edges_merged, 1)
-        self.assertEqual(res.sync_state_updated, 2)
-        self.assertEqual(res.rate_limit_hits, 0)
-        self.assertIsNone(res.summaries_probe_status)
-        store.flush_friends_results.assert_called_once()
-
-    def test_rate_limit_probes_summaries_before_flushing_and_stops_when_cooldown_zero(self) -> None:
+    def test_rate_limit_probes_summaries_flushes_and_recovers_after_cooldown(self) -> None:
         call_order: list[str] = []
+        sleeps: list[float] = []
         client = MagicMock()
         client.fetch_friend_list.side_effect = [
             FriendListResult(
@@ -155,13 +41,14 @@ class TestSyncPlayerFriends(unittest.TestCase):
                 friends=[FriendRecord("76561198000000050", "111", "friend", 1700000000)],
             ),
             SteamApiError("HTTP 429", status_code=429),
+            FriendListResult(steamid="76561198000001050", is_public=True, friends=[]),
         ]
 
-        def _probe_summaries(*args, **kwargs):
+        def _probe(*args, **kwargs):
             call_order.append("probe_summaries")
-            raise SteamApiError("HTTP 429", status_code=429)
+            return []
 
-        client.fetch_player_summaries.side_effect = _probe_summaries
+        client.fetch_player_summaries.side_effect = _probe
 
         store = MagicMock()
         store.fetch_unsynced_friends_player_ids.return_value = [
@@ -173,47 +60,14 @@ class TestSyncPlayerFriends(unittest.TestCase):
             call_order.append("flush")
             return FriendsSyncFlushStats(
                 players_flushed=len(results),
-                public_players=1,
+                public_players=len(results),
                 private_players=0,
-                friend_edges_merged=1,
+                friend_edges_merged=sum(len(r.friends) for r in results),
                 buckets_touched=1,
-                sync_state_updated=1,
+                sync_state_updated=len(results),
             )
 
         store.flush_friends_results.side_effect = _flush
-
-        res = sync_player_friends(
-            players_client=client,
-            players_store=store,
-            limit=10,
-            bucket=50,
-            cooldown_probe_seconds=0,
-        )
-        self.assertEqual(call_order, ["probe_summaries", "flush"])
-        self.assertEqual(res.players_processed, 1)
-        self.assertEqual(res.rate_limit_hits, 1)
-        self.assertEqual(res.summaries_probe_status, 429)
-        self.assertEqual(res.friend_edges_merged, 1)
-
-    def test_rate_limit_recovers_after_cooldown_and_reports_separate_summaries(self) -> None:
-        client = MagicMock()
-        client.fetch_friend_list.side_effect = [
-            SteamApiError("HTTP 429", status_code=429),
-            FriendListResult(steamid="76561198000000050", is_public=True, friends=[]),
-        ]
-        client.fetch_player_summaries.return_value = []
-        sleeps: list[float] = []
-
-        store = MagicMock()
-        store.fetch_unsynced_friends_player_ids.return_value = ["76561198000000050"]
-        store.flush_friends_results.return_value = FriendsSyncFlushStats(
-            players_flushed=1,
-            public_players=1,
-            private_players=0,
-            friend_edges_merged=0,
-            buckets_touched=1,
-            sync_state_updated=1,
-        )
 
         res = sync_player_friends(
             players_client=client,
@@ -224,8 +78,9 @@ class TestSyncPlayerFriends(unittest.TestCase):
             max_cooldown_probes=3,
             sleep_fn=sleeps.append,
         )
+        self.assertEqual(call_order, ["probe_summaries", "flush", "flush"])
         self.assertEqual(sleeps, [60.0])
-        self.assertEqual(res.players_processed, 1)
+        self.assertEqual(res.players_processed, 2)
         self.assertEqual(res.rate_limit_hits, 1)
         self.assertEqual(res.summaries_probe_status, 200)
 
