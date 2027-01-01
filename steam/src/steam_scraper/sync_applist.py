@@ -11,15 +11,8 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-import pyarrow.parquet as pq
-
-from .applist import AppListClient, AppListFilters
-from .bq_store import (
-    BigQueryAppStore,
-    MergeStats,
-    PipelineRunRecord,
-    apps_to_arrow_table,
-)
+from .applist import AppListClient
+from .bq_store import BigQueryAppStore, MergeStats, PipelineRunRecord
 from .config import Settings
 from .http_client import SteamHttpClient, redact_secrets
 
@@ -38,57 +31,33 @@ class SyncResult:
     apps_inserted: int
     apps_updated: int
     history_inserted: int
-    dry_run: bool
 
 
 def run_applist_sync(
     settings: Settings,
     *,
-    dry_run: bool = False,
-    max_pages: int | None = None,
-    output_parquet: Path | None = None,
     applist_client: AppListClient | None = None,
     store: BigQueryAppStore | None = None,
     now_fn: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
 ) -> SyncResult:
-    """Run a full Steam App ID sync into staging and MERGE into `apps`."""
-    if max_pages is not None and not dry_run:
-        raise ValueError("--max-pages is only allowed with --dry-run to avoid partial catalog syncs.")
-
+    """Fetch the full Steam catalog into staging, log per-field diffs, and MERGE into `apps`."""
     run_id = uuid.uuid4().hex
     started_at = now_fn()
-    if started_at.tzinfo is None:
-        started_at = started_at.replace(tzinfo=timezone.utc)
-    else:
-        started_at = started_at.astimezone(timezone.utc)
-
-    filters = AppListFilters(
-        include_games=settings.include_games,
-        include_dlc=settings.include_dlc,
-        include_software=settings.include_software,
-        include_videos=settings.include_videos,
-        include_hardware=settings.include_hardware,
+    started_at = (
+        started_at.replace(tzinfo=timezone.utc)
+        if started_at.tzinfo is None
+        else started_at.astimezone(timezone.utc)
     )
 
-    bq_store: BigQueryAppStore | None = None
-    if not dry_run:
-        bq_store = store or BigQueryAppStore(
-            project_id=settings.gcp_project_id or "",
-            dataset=settings.bq_dataset,
-            staging_dataset=settings.bq_staging_dataset,
-            location=settings.bq_location,
-        )
-        bq_store.ensure_tables()
-
-    sync_mode = "FULL"
-    logger.info(
-        "Starting %s run_id=%s mode=%s dry_run=%s types=%s",
-        PIPELINE_NAME,
-        run_id,
-        sync_mode,
-        dry_run,
-        filters.enabled_types(),
+    bq_store = store or BigQueryAppStore(
+        project_id=settings.gcp_project_id or "",
+        dataset=settings.bq_dataset,
+        staging_dataset=settings.bq_staging_dataset,
+        location=settings.bq_location,
     )
+    bq_store.ensure_tables()
+
+    logger.info("Starting %s run_id=%s mode=FULL", PIPELINE_NAME, run_id)
 
     owns_http = applist_client is None
     http_client: SteamHttpClient | None = None
@@ -102,53 +71,17 @@ def run_applist_sync(
         else:
             client = applist_client
 
-        apps = client.fetch_apps(
-            filters=filters,
-            max_results=settings.applist_page_size,
-            max_pages=max_pages,
-        )
-
-        if output_parquet is not None:
-            output_parquet.parent.mkdir(parents=True, exist_ok=True)
-            arrow_table = apps_to_arrow_table(apps, synced_at=started_at)
-            pq.write_table(arrow_table, output_parquet, compression="snappy")
-            logger.info("Wrote %d apps to local Parquet: %s", len(apps), output_parquet)
-
-        if dry_run:
-            logger.info("Dry run complete: fetched %d apps (no BigQuery writes).", len(apps))
-            for sample in apps[:5]:
-                logger.info(
-                    "  sample: appid=%d type=%s name=%r last_modified=%d price_change=%d",
-                    sample.appid,
-                    sample.app_type,
-                    sample.name,
-                    sample.last_modified_unix,
-                    sample.price_change_number,
-                )
-            return SyncResult(
-                run_id=run_id,
-                sync_mode=sync_mode,
-                apps_fetched=len(apps),
-                apps_inserted=0,
-                apps_updated=0,
-                history_inserted=0,
-                dry_run=True,
-            )
-
-        assert bq_store is not None
+        apps = client.fetch_apps()
         merge_stats = bq_store.upsert_apps(apps, synced_at=started_at) if apps else MergeStats(0, 0, 0)
-        finished_at = now_fn()
 
         bq_store.record_run(
             PipelineRunRecord(
                 run_id=run_id,
                 pipeline_name=PIPELINE_NAME,
-                sync_mode=sync_mode,
+                sync_mode="FULL",
                 started_at=started_at,
-                finished_at=finished_at,
+                finished_at=now_fn(),
                 status="SUCCESS",
-                if_modified_since_unix=None,
-                watermark_unix=int(started_at.timestamp()),
                 apps_fetched=len(apps),
                 apps_inserted=merge_stats.inserted,
                 apps_updated=merge_stats.updated,
@@ -157,9 +90,8 @@ def run_applist_sync(
         )
 
         logger.info(
-            "Sync SUCCESS run_id=%s mode=%s fetched=%d inserted=%d updated=%d history=%d",
+            "Sync SUCCESS run_id=%s fetched=%d inserted=%d updated=%d history=%d",
             run_id,
-            sync_mode,
             len(apps),
             merge_stats.inserted,
             merge_stats.updated,
@@ -167,63 +99,42 @@ def run_applist_sync(
         )
         return SyncResult(
             run_id=run_id,
-            sync_mode=sync_mode,
+            sync_mode="FULL",
             apps_fetched=len(apps),
             apps_inserted=merge_stats.inserted,
             apps_updated=merge_stats.updated,
             history_inserted=merge_stats.history_inserted,
-            dry_run=False,
         )
 
     except Exception as exc:
         safe_msg = redact_secrets(str(exc), settings.steam_api_key)[:1000]
         logger.error("Sync FAILED run_id=%s: %s", run_id, safe_msg)
-        if bq_store is not None:
-            try:
-                bq_store.record_run(
-                    PipelineRunRecord(
-                        run_id=run_id,
-                        pipeline_name=PIPELINE_NAME,
-                        sync_mode=sync_mode,
-                        started_at=started_at,
-                        finished_at=now_fn(),
-                        status="FAILED",
-                        if_modified_since_unix=None,
-                        watermark_unix=None,
-                        apps_fetched=0,
-                        apps_inserted=0,
-                        apps_updated=0,
-                        error_message=safe_msg,
-                    )
+        try:
+            bq_store.record_run(
+                PipelineRunRecord(
+                    run_id=run_id,
+                    pipeline_name=PIPELINE_NAME,
+                    sync_mode="FULL",
+                    started_at=started_at,
+                    finished_at=now_fn(),
+                    status="FAILED",
+                    apps_fetched=0,
+                    apps_inserted=0,
+                    apps_updated=0,
+                    error_message=safe_msg,
                 )
-            except Exception as record_exc:
-                logger.warning("Could not write FAILED run audit row to BigQuery: %s", record_exc)
+            )
+        except Exception as record_exc:
+            logger.warning("Could not write FAILED run audit row to BigQuery: %s", record_exc)
         raise
     finally:
         if owns_http and http_client is not None:
             http_client.close()
 
 
-def _build_parser() -> argparse.ArgumentParser:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Sync the full Steam App ID catalog into BigQuery (staging load + MERGE)."
-    )
-    parser.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Fetch from Steam without creating or writing BigQuery tables.",
-    )
-    parser.add_argument(
-        "--max-pages",
-        type=int,
-        default=None,
-        help="Limit pages fetched per app type (requires --dry-run).",
-    )
-    parser.add_argument(
-        "--output-parquet",
-        type=Path,
-        default=None,
-        help="Optional path to also write fetched rows as a local Parquet file.",
+        description="Sync the full Steam App ID catalog into BigQuery (staging load + history + MERGE)."
     )
     parser.add_argument(
         "--env-file",
@@ -231,17 +142,7 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional path to a .env file (defaults to .env in working directory).",
     )
-    parser.add_argument(
-        "-v",
-        "--verbose",
-        action="store_true",
-        help="Enable debug logging.",
-    )
-    return parser
-
-
-def main(argv: list[str] | None = None) -> int:
-    parser = _build_parser()
+    parser.add_argument("-v", "--verbose", action="store_true", help="Enable debug logging.")
     args = parser.parse_args(argv)
 
     logging.basicConfig(
@@ -251,16 +152,8 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     try:
-        settings = Settings.from_env(
-            env_file=args.env_file,
-            require_bigquery=not args.dry_run,
-        )
-        run_applist_sync(
-            settings,
-            dry_run=args.dry_run,
-            max_pages=args.max_pages,
-            output_parquet=args.output_parquet,
-        )
+        settings = Settings.from_env(env_file=args.env_file, require_bigquery=True)
+        run_applist_sync(settings)
     except Exception as exc:
         logger.error("Aborted: %s", exc)
         return 1

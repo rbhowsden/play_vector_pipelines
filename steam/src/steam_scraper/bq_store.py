@@ -44,8 +44,6 @@ _RUNS_ARROW_SCHEMA = pa.schema(
         pa.field("started_at", pa.timestamp("us", tz="UTC"), nullable=False),
         pa.field("finished_at", pa.timestamp("us", tz="UTC"), nullable=False),
         pa.field("status", pa.string(), nullable=False),
-        pa.field("if_modified_since_unix", pa.int64(), nullable=True),
-        pa.field("watermark_unix", pa.int64(), nullable=True),
         pa.field("apps_fetched", pa.int64(), nullable=False),
         pa.field("apps_inserted", pa.int64(), nullable=False),
         pa.field("apps_updated", pa.int64(), nullable=False),
@@ -72,15 +70,6 @@ _APPS_HISTORY_BQ_SCHEMA = [
     bigquery.SchemaField("new_value", "STRING", mode="NULLABLE"),
 ]
 
-_STAGING_BQ_SCHEMA = [
-    bigquery.SchemaField("appid", "INT64", mode="REQUIRED"),
-    bigquery.SchemaField("name", "STRING", mode="NULLABLE"),
-    bigquery.SchemaField("app_type", "STRING", mode="REQUIRED"),
-    bigquery.SchemaField("last_modified", "TIMESTAMP", mode="NULLABLE"),
-    bigquery.SchemaField("price_change_number", "INT64", mode="REQUIRED"),
-    bigquery.SchemaField("synced_at", "TIMESTAMP", mode="REQUIRED"),
-]
-
 _RUNS_BQ_SCHEMA = [
     bigquery.SchemaField("run_id", "STRING", mode="REQUIRED"),
     bigquery.SchemaField("pipeline_name", "STRING", mode="REQUIRED"),
@@ -88,8 +77,6 @@ _RUNS_BQ_SCHEMA = [
     bigquery.SchemaField("started_at", "TIMESTAMP", mode="REQUIRED"),
     bigquery.SchemaField("finished_at", "TIMESTAMP", mode="REQUIRED"),
     bigquery.SchemaField("status", "STRING", mode="REQUIRED"),
-    bigquery.SchemaField("if_modified_since_unix", "INT64", mode="NULLABLE"),
-    bigquery.SchemaField("watermark_unix", "INT64", mode="NULLABLE"),
     bigquery.SchemaField("apps_fetched", "INT64", mode="REQUIRED"),
     bigquery.SchemaField("apps_inserted", "INT64", mode="REQUIRED"),
     bigquery.SchemaField("apps_updated", "INT64", mode="REQUIRED"),
@@ -108,7 +95,7 @@ class MergeStats:
 
 @dataclass(frozen=True)
 class PipelineRunRecord:
-    """Audit and watermark record written after every sync run."""
+    """Audit record written after every sync run."""
 
     run_id: str
     pipeline_name: str
@@ -116,8 +103,6 @@ class PipelineRunRecord:
     started_at: datetime
     finished_at: datetime
     status: str
-    if_modified_since_unix: int | None
-    watermark_unix: int | None
     apps_fetched: int
     apps_inserted: int
     apps_updated: int
@@ -156,8 +141,6 @@ def run_record_to_arrow_table(record: PipelineRunRecord) -> pa.Table:
             "started_at": [_ensure_utc(record.started_at)],
             "finished_at": [_ensure_utc(record.finished_at)],
             "status": [record.status],
-            "if_modified_since_unix": [record.if_modified_since_unix],
-            "watermark_unix": [record.watermark_unix],
             "apps_fetched": [record.apps_fetched],
             "apps_inserted": [record.apps_inserted],
             "apps_updated": [record.apps_updated],
@@ -187,71 +170,24 @@ def build_apps_history_insert_sql(
 ) -> str:
     """Build SQL that logs 1 row per changed field (or `new_app`) into `apps_history`."""
     return f"""
-    INSERT INTO `{history_table_id}` (
-        observed_dt,
-        appid,
-        change_type,
-        old_value,
-        new_value
-    )
-    WITH diffs AS (
-        SELECT
-            DATE(S.synced_at) AS observed_dt,
-            S.appid,
-            CASE
-                WHEN T.appid IS NULL THEN [
-                    STRUCT(
-                        'new_app' AS change_type,
-                        CAST(NULL AS STRING) AS old_value,
-                        S.name AS new_value
-                    )
-                ]
-                ELSE ARRAY(
-                    SELECT AS STRUCT change_type, old_value, new_value
-                    FROM UNNEST([
-                        IF(
-                            T.name IS DISTINCT FROM S.name,
-                            STRUCT('name' AS change_type, T.name AS old_value, S.name AS new_value),
-                            NULL
-                        ),
-                        IF(
-                            T.app_type IS DISTINCT FROM S.app_type,
-                            STRUCT('app_type' AS change_type, T.app_type AS old_value, S.app_type AS new_value),
-                            NULL
-                        ),
-                        IF(
-                            T.last_modified IS DISTINCT FROM S.last_modified,
-                            STRUCT(
-                                'last_modified' AS change_type,
-                                FORMAT_TIMESTAMP('%Y-%m-%dT%H:%M:%SZ', T.last_modified) AS old_value,
-                                FORMAT_TIMESTAMP('%Y-%m-%dT%H:%M:%SZ', S.last_modified) AS new_value
-                            ),
-                            NULL
-                        ),
-                        IF(
-                            T.price_change_number IS DISTINCT FROM S.price_change_number,
-                            STRUCT(
-                                'price_change_number' AS change_type,
-                                CAST(T.price_change_number AS STRING) AS old_value,
-                                CAST(S.price_change_number AS STRING) AS new_value
-                            ),
-                            NULL
-                        )
-                    ])
-                    WHERE change_type IS NOT NULL
-                )
-            END AS changes
-        FROM `{staging_table_id}` AS S
-        LEFT JOIN `{target_table_id}` AS T
-          ON T.appid = S.appid
-    )
+    INSERT INTO `{history_table_id}` (observed_dt, appid, change_type, old_value, new_value)
     SELECT
-        d.observed_dt,
-        d.appid,
+        DATE(S.synced_at) AS observed_dt,
+        S.appid,
         c.change_type,
         c.old_value,
         c.new_value
-    FROM diffs AS d, UNNEST(d.changes) AS c
+    FROM `{staging_table_id}` AS S
+    LEFT JOIN `{target_table_id}` AS T ON T.appid = S.appid
+    CROSS JOIN UNNEST([
+        STRUCT('new_app'             AS change_type, CAST(NULL AS STRING) AS old_value, S.name AS new_value),
+        STRUCT('name',                               T.name,                            S.name),
+        STRUCT('app_type',                           T.app_type,                        S.app_type),
+        STRUCT('last_modified',                      FORMAT_TIMESTAMP('%Y-%m-%dT%H:%M:%SZ', T.last_modified), FORMAT_TIMESTAMP('%Y-%m-%dT%H:%M:%SZ', S.last_modified)),
+        STRUCT('price_change_number',                CAST(T.price_change_number AS STRING), CAST(S.price_change_number AS STRING))
+    ]) AS c
+    WHERE (T.appid IS NULL     AND c.change_type = 'new_app')
+       OR (T.appid IS NOT NULL AND c.change_type != 'new_app' AND c.old_value IS DISTINCT FROM c.new_value)
     """
 
 
@@ -362,9 +298,6 @@ class BigQueryAppStore:
         apps_history_table.clustering_fields = ["appid", "change_type"]
         self._client.create_table(apps_history_table, exists_ok=True)
 
-        staging_table = bigquery.Table(self.staging_table_id, schema=_STAGING_BQ_SCHEMA)
-        self._client.create_table(staging_table, exists_ok=True)
-
         runs_table = bigquery.Table(self.runs_table_id, schema=_RUNS_BQ_SCHEMA)
         self._client.create_table(runs_table, exists_ok=True)
 
@@ -381,7 +314,6 @@ class BigQueryAppStore:
         load_config = bigquery.LoadJobConfig(
             source_format=bigquery.SourceFormat.PARQUET,
             write_disposition=bigquery.WriteDisposition.WRITE_TRUNCATE,
-            schema=_STAGING_BQ_SCHEMA,
         )
         logger.info(
             "Loading %d apps (%.1f KB Parquet) into %s",

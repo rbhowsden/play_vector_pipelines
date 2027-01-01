@@ -9,12 +9,6 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 
-def _parse_bool(raw: str | None, default: bool) -> bool:
-    if raw is None or raw == "":
-        return default
-    return raw.strip().lower() in {"1", "true", "yes", "y", "on"}
-
-
 @dataclass(frozen=True)
 class Settings:
     """Runtime settings loaded from environment variables (and optional .env)."""
@@ -24,12 +18,6 @@ class Settings:
     bq_dataset: str
     bq_location: str
     request_interval_seconds: float
-    applist_page_size: int
-    include_games: bool
-    include_dlc: bool
-    include_software: bool
-    include_videos: bool
-    include_hardware: bool
     bq_staging_dataset: str = "steam_staging"
     details_batch_size: int = 100
     details_flush_size: int = 2500
@@ -81,7 +69,6 @@ class Settings:
         bq_staging_dataset = os.getenv("BQ_STAGING_DATASET", "steam_staging").strip() or "steam_staging"
         bq_location = os.getenv("BQ_LOCATION", "US").strip()
         request_interval = float(os.getenv("STEAM_REQUEST_INTERVAL_SECONDS", "1.0"))
-        page_size = int(os.getenv("STEAM_APPLIST_PAGE_SIZE", "50000"))
         details_batch_size = int(os.getenv("STEAM_DETAILS_BATCH_SIZE", "100"))
         details_flush_size = int(os.getenv("STEAM_DETAILS_FLUSH_SIZE", "2500"))
         details_language = os.getenv("STEAM_LANGUAGE", "english").strip() or "english"
@@ -90,8 +77,6 @@ class Settings:
         reviews_flush_size = int(os.getenv("STEAM_REVIEWS_FLUSH_SIZE", "100000"))
         reviews_overlap_seconds = int(os.getenv("STEAM_REVIEWS_OVERLAP_SECONDS", "300"))
 
-        if not (1 <= page_size <= 50000):
-            raise ValueError("STEAM_APPLIST_PAGE_SIZE must be between 1 and 50000.")
         if not (1 <= details_batch_size <= 200):
             raise ValueError("STEAM_DETAILS_BATCH_SIZE must be between 1 and 200.")
         if details_flush_size < 1:
@@ -112,12 +97,6 @@ class Settings:
             bq_staging_dataset=bq_staging_dataset,
             bq_location=bq_location,
             request_interval_seconds=request_interval,
-            applist_page_size=page_size,
-            include_games=_parse_bool(os.getenv("STEAM_INCLUDE_GAMES"), True),
-            include_dlc=_parse_bool(os.getenv("STEAM_INCLUDE_DLC"), True),
-            include_software=_parse_bool(os.getenv("STEAM_INCLUDE_SOFTWARE"), True),
-            include_videos=_parse_bool(os.getenv("STEAM_INCLUDE_VIDEOS"), True),
-            include_hardware=_parse_bool(os.getenv("STEAM_INCLUDE_HARDWARE"), True),
             details_batch_size=details_batch_size,
             details_flush_size=details_flush_size,
             details_language=details_language,

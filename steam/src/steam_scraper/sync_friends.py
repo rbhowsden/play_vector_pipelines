@@ -268,8 +268,6 @@ def sync_player_friends(
                 started_at=started_at,
                 finished_at=now_fn(),
                 status=status,
-                if_modified_since_unix=None,
-                watermark_unix=None,
                 apps_fetched=players_processed,
                 apps_inserted=friend_edges_merged,
                 apps_updated=sync_state_updated,

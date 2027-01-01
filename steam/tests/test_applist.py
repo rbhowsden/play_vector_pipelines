@@ -9,7 +9,7 @@ from unittest.mock import MagicMock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from steam_scraper.applist import AppListClient, AppListFilters
+from steam_scraper.applist import AppListClient
 from steam_scraper.http_client import SteamApiError, SteamHttpClient, redact_secrets
 
 
@@ -112,6 +112,7 @@ class TestHttpClient(unittest.TestCase):
 class TestAppListClient(unittest.TestCase):
     def test_paginates_and_deduplicates_apps(self) -> None:
         http = MagicMock()
+        empty = {"response": {"apps": [], "have_more_results": False}}
         http.get_json.side_effect = [
             {
                 "response": {
@@ -133,19 +134,14 @@ class TestAppListClient(unittest.TestCase):
                     "have_more_results": False,
                 }
             },
+            empty,  # dlc
+            empty,  # software
+            empty,  # video
+            empty,  # hardware
         ]
 
         client = AppListClient(http)
-        apps = client.fetch_apps(
-            filters=AppListFilters(
-                include_games=True,
-                include_dlc=False,
-                include_software=False,
-                include_videos=False,
-                include_hardware=False,
-            ),
-            max_results=2,
-        )
+        apps = client.fetch_apps(max_results=2)
 
         self.assertEqual([a.appid for a in apps], [10, 20, 30])
         self.assertEqual(apps[1].name, "TFC Updated")
@@ -178,18 +174,11 @@ class TestAppListClient(unittest.TestCase):
         ]
         client = AppListClient(http)
         with self.assertRaises(SteamApiError):
-            client.fetch_apps(
-                filters=AppListFilters(
-                    include_games=True,
-                    include_dlc=False,
-                    include_software=False,
-                    include_videos=False,
-                    include_hardware=False,
-                )
-            )
+            client.fetch_apps()
 
     def test_multi_type_fetch_preserves_game_classification(self) -> None:
         http = MagicMock()
+        empty = {"response": {"apps": [], "have_more_results": False}}
         http.get_json.side_effect = [
             {
                 "response": {
@@ -206,17 +195,12 @@ class TestAppListClient(unittest.TestCase):
                     "have_more_results": False,
                 }
             },
+            empty,  # software
+            empty,  # video
+            empty,  # hardware
         ]
         client = AppListClient(http)
-        apps = client.fetch_apps(
-            filters=AppListFilters(
-                include_games=True,
-                include_dlc=True,
-                include_software=False,
-                include_videos=False,
-                include_hardware=False,
-            )
-        )
+        apps = client.fetch_apps()
         self.assertEqual([(a.appid, a.app_type) for a in apps], [(100, "game"), (101, "dlc")])
 
 

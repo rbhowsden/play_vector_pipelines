@@ -1,10 +1,9 @@
-"""Unit tests for BigQuery Parquet conversion, MERGE SQL, and daily sync orchestration."""
+"""Unit tests for BigQuery Parquet conversion, MERGE/history SQL, and daily sync orchestration."""
 
 from __future__ import annotations
 
 import io
 import sys
-import tempfile
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
@@ -35,12 +34,6 @@ def _make_settings() -> Settings:
         bq_dataset="steam",
         bq_location="US",
         request_interval_seconds=0.0,
-        applist_page_size=50000,
-        include_games=True,
-        include_dlc=False,
-        include_software=False,
-        include_videos=False,
-        include_hardware=False,
     )
 
 
@@ -73,8 +66,6 @@ class TestBigQuerySerialization(unittest.TestCase):
             started_at=now,
             finished_at=now,
             status="SUCCESS",
-            if_modified_since_unix=None,
-            watermark_unix=int(now.timestamp()),
             apps_fetched=10,
             apps_inserted=10,
             apps_updated=0,
@@ -87,7 +78,8 @@ class TestBigQuerySerialization(unittest.TestCase):
         restored = pq.read_table(buf)
         self.assertEqual(restored.num_rows, 1)
         self.assertIsNone(restored.column("error_message").to_pylist()[0])
-        self.assertIsNone(restored.column("if_modified_since_unix").to_pylist()[0])
+        self.assertNotIn("if_modified_since_unix", restored.column_names)
+        self.assertNotIn("watermark_unix", restored.column_names)
 
     def test_merge_sql_flags_needs_detail_refresh_on_change_and_insert(self) -> None:
         sql = build_merge_sql("proj.steam.apps", "proj.steam_staging.apps_staging")
@@ -109,15 +101,17 @@ class TestBigQuerySerialization(unittest.TestCase):
         for change_type in ("'new_app'", "'name'", "'app_type'", "'last_modified'", "'price_change_number'"):
             self.assertIn(change_type, sql)
 
-    def test_ensure_tables_creates_apps_history_partitioned_by_observed_dt(self) -> None:
+    def test_ensure_tables_creates_apps_history_and_staging_dataset(self) -> None:
         mock_bq = MagicMock()
         store = BigQueryAppStore(project_id="p", dataset="steam", client=mock_bq)
         store.ensure_tables()
+        created_datasets = [call.args[0].dataset_id for call in mock_bq.create_dataset.call_args_list]
+        self.assertEqual(created_datasets, ["steam", "steam_staging"])
         created = {call.args[0].table_id: call.args[0] for call in mock_bq.create_table.call_args_list}
         self.assertEqual(created["apps_history"].dataset_id, "steam")
         self.assertEqual(created["apps_history"].time_partitioning.field, "observed_dt")
         self.assertEqual(created["apps_history"].clustering_fields, ["appid", "change_type"])
-        self.assertEqual(created["apps_staging"].dataset_id, "steam_staging")
+        self.assertEqual(store.staging_table_id, "p.steam_staging.apps_staging")
 
 
 class TestSyncOrchestration(unittest.TestCase):
@@ -128,7 +122,7 @@ class TestSyncOrchestration(unittest.TestCase):
             AppRecord(1145360, "Hades", "game", 1758127023, 10),
         ]
         store = MagicMock()
-        store.upsert_apps.return_value = MergeStats(inserted=1, updated=0)
+        store.upsert_apps.return_value = MergeStats(inserted=1, updated=0, history_inserted=1)
 
         result = run_applist_sync(
             _make_settings(),
@@ -139,12 +133,12 @@ class TestSyncOrchestration(unittest.TestCase):
 
         self.assertEqual(result.sync_mode, "FULL")
         self.assertEqual(result.apps_inserted, 1)
+        self.assertEqual(result.history_inserted, 1)
         store.ensure_tables.assert_called_once()
         store.upsert_apps.assert_called_once()
         store.record_run.assert_called_once()
         recorded: PipelineRunRecord = store.record_run.call_args[0][0]
         self.assertEqual(recorded.status, "SUCCESS")
-        self.assertIsNone(recorded.if_modified_since_unix)
 
     def test_empty_fetch_skips_upsert_and_records_success(self) -> None:
         fixed_now = datetime(2026, 12, 12, 8, 0, 0, tzinfo=timezone.utc)
@@ -181,37 +175,7 @@ class TestSyncOrchestration(unittest.TestCase):
         store.record_run.assert_called_once()
         recorded: PipelineRunRecord = store.record_run.call_args[0][0]
         self.assertEqual(recorded.status, "FAILED")
-        self.assertIsNone(recorded.watermark_unix)
         self.assertNotIn("TEST_SECRET_KEY", recorded.error_message or "")
-
-    def test_max_pages_rejected_without_dry_run(self) -> None:
-        with self.assertRaises(ValueError):
-            run_applist_sync(_make_settings(), dry_run=False, max_pages=1)
-
-    def test_dry_run_writes_parquet_without_touching_bigquery(self) -> None:
-        fixed_now = datetime(2026, 12, 12, 8, 0, 0, tzinfo=timezone.utc)
-        applist = MagicMock()
-        applist.fetch_apps.return_value = [
-            AppRecord(10, "Counter-Strike", "game", 1700000000, 1),
-        ]
-        store = MagicMock()
-        with tempfile.TemporaryDirectory() as tmpdir:
-            out_path = Path(tmpdir) / "apps.parquet"
-            result = run_applist_sync(
-                _make_settings(),
-                dry_run=True,
-                max_pages=1,
-                output_parquet=out_path,
-                applist_client=applist,
-                store=store,
-                now_fn=lambda: fixed_now,
-            )
-            self.assertTrue(result.dry_run)
-            self.assertTrue(out_path.exists())
-            table = pq.read_table(out_path)
-            self.assertEqual(table.num_rows, 1)
-            store.ensure_tables.assert_not_called()
-            store.upsert_apps.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -10,14 +10,15 @@ from .http_client import SteamApiError, SteamHttpClient
 logger = logging.getLogger(__name__)
 
 GET_APPLIST_URL = "https://api.steampowered.com/IStoreService/GetAppList/v1/"
+APPLIST_PAGE_SIZE = 50000
 
-_TYPE_TO_FLAG: dict[str, str] = {
-    "game": "include_games",
-    "dlc": "include_dlc",
-    "software": "include_software",
-    "video": "include_videos",
-    "hardware": "include_hardware",
-}
+APP_TYPE_FLAGS: tuple[tuple[str, str], ...] = (
+    ("game", "include_games"),
+    ("dlc", "include_dlc"),
+    ("software", "include_software"),
+    ("video", "include_videos"),
+    ("hardware", "include_hardware"),
+)
 
 
 @dataclass(frozen=True)
@@ -31,58 +32,17 @@ class AppRecord:
     price_change_number: int
 
 
-@dataclass(frozen=True)
-class AppListFilters:
-    """Catalog type flags passed to `IStoreService/GetAppList/v1`."""
-
-    include_games: bool = True
-    include_dlc: bool = True
-    include_software: bool = True
-    include_videos: bool = True
-    include_hardware: bool = True
-
-    def enabled_types(self) -> list[str]:
-        types: list[str] = []
-        if self.include_games:
-            types.append("game")
-        if self.include_dlc:
-            types.append("dlc")
-        if self.include_software:
-            types.append("software")
-        if self.include_videos:
-            types.append("video")
-        if self.include_hardware:
-            types.append("hardware")
-        return types
-
-
 class AppListClient:
-    """Paginated fetcher for `IStoreService/GetAppList/v1`."""
+    """Paginated fetcher for `IStoreService/GetAppList/v1` across all 5 Steam app types."""
 
     def __init__(self, http_client: SteamHttpClient) -> None:
         self._http = http_client
 
-    def fetch_apps(
-        self,
-        *,
-        filters: AppListFilters | None = None,
-        max_results: int = 50000,
-        max_pages: int | None = None,
-    ) -> list[AppRecord]:
-        """Fetch all matching apps, querying each enabled app type cleanly so `app_type` is exact."""
-        active_filters = filters or AppListFilters()
-        enabled_types = active_filters.enabled_types()
-        if not enabled_types:
-            raise ValueError("At least one app type filter (e.g. include_games) must be enabled.")
-
+    def fetch_apps(self, *, max_results: int = APPLIST_PAGE_SIZE) -> list[AppRecord]:
+        """Fetch the full catalog across all 5 app types so `app_type` is exact."""
         deduped: dict[int, AppRecord] = {}
-        for app_type in enabled_types:
-            records = self._fetch_single_type(
-                app_type=app_type,
-                max_results=max_results,
-                max_pages=max_pages,
-            )
-            for rec in records:
+        for app_type, flag in APP_TYPE_FLAGS:
+            for rec in self._fetch_single_type(app_type=app_type, flag=flag, max_results=max_results):
                 existing = deduped.get(rec.appid)
                 if existing is None or rec.last_modified_unix >= existing.last_modified_unix:
                     # Preserve "game" classification if an app ever appears in multiple buckets.
@@ -103,32 +63,19 @@ class AppListClient:
         self,
         *,
         app_type: str,
+        flag: str,
         max_results: int,
-        max_pages: int | None,
     ) -> list[AppRecord]:
         records: list[AppRecord] = []
         last_appid: int | None = None
         page = 0
 
         while True:
-            if max_pages is not None and page >= max_pages:
-                logger.info(
-                    "Reached max_pages=%d for app_type=%s; stopping early with %d apps.",
-                    max_pages,
-                    app_type,
-                    len(records),
-                )
-                break
-
             params: dict[str, object] = {
                 "max_results": max_results,
-                "include_games": "false",
-                "include_dlc": "false",
-                "include_software": "false",
-                "include_videos": "false",
-                "include_hardware": "false",
+                **{f: "false" for _, f in APP_TYPE_FLAGS},
+                flag: "true",
             }
-            params[_TYPE_TO_FLAG[app_type]] = "true"
             if last_appid is not None:
                 params["last_appid"] = last_appid
 
@@ -167,10 +114,7 @@ class AppListClient:
             if not have_more or not raw_apps:
                 break
 
-            if next_last_appid is None:
-                next_last_appid = raw_apps[-1]["appid"]
-            next_last_appid_int = int(next_last_appid)
-
+            next_last_appid_int = int(next_last_appid if next_last_appid is not None else raw_apps[-1]["appid"])
             if last_appid is not None and next_last_appid_int <= last_appid:
                 raise SteamApiError(
                     f"GetAppList pagination stalled at last_appid={next_last_appid_int} "

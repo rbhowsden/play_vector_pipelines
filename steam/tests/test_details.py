@@ -126,12 +126,6 @@ def _make_settings() -> Settings:
         bq_dataset="steam",
         bq_location="US",
         request_interval_seconds=0.0,
-        applist_page_size=50000,
-        include_games=True,
-        include_dlc=False,
-        include_software=False,
-        include_videos=False,
-        include_hardware=False,
         details_batch_size=2,
         details_flush_size=3,
     )

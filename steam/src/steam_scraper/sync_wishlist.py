@@ -482,8 +482,6 @@ def sync_player_wishlists(
                 started_at=started_at,
                 finished_at=now_fn(),
                 status=status,
-                if_modified_since_unix=None,
-                watermark_unix=None,
                 apps_fetched=players_processed,
                 apps_inserted=item_rows_appended,
                 apps_updated=sync_state_updated,

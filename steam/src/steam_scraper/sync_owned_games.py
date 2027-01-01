@@ -229,8 +229,6 @@ def sync_player_owned_games(
                 started_at=started_at,
                 finished_at=now_fn(),
                 status=status,
-                if_modified_since_unix=None,
-                watermark_unix=None,
                 apps_fetched=players_processed,
                 apps_inserted=game_rows_appended,
                 apps_updated=sync_state_updated,
