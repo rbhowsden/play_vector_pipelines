@@ -1,648 +1,369 @@
-"""Resumable Steam player friends-list sync orchestrator, CLI, and rate-limit probe.
-
-Fetches `ISteamUser/GetFriendList/v1` (1 Steam ID per call; HTTP 401 = private),
-flushes friend edges to `steam_player_friends` and state flags (`friends_public`,
-`friends_synced_at`) to `player_sync_state` via partition-pruned BigQuery MERGEs.
-
-On an HTTP 429 wall, immediately fires a 1-call scope probe to
-`ISteamUser/GetPlayerSummaries/v2` (and optionally `GetOwnedGames/v1`) BEFORE
-flushing to BigQuery so we capture whether they share a rate-limit bucket at the
-exact moment of throttling.
-"""
+"""Resumable Steam player friends-list sync with 429 scope probe & cooldown recovery."""
 
 from __future__ import annotations
 
 import argparse
 import logging
+import os
 import sys
 import time
 import uuid
-from collections.abc import Callable
-from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .bq_players_store import BigQueryPlayersStore
-from .bq_runs import BigQueryRunLog, PipelineRunRecord
-from .config import Settings
+import pyarrow as pa
+from google.cloud import bigquery
+
+from .bq import (
+    NUM_STEAMID_BUCKETS,
+    bq_env,
+    bucket_filter,
+    compute_steamid_bucket,
+    ensure_datasets,
+    ensure_pipeline_runs,
+    ensure_player_sync_state,
+    load_parquet,
+    record_run,
+    safe_record_failed_run,
+    unix_to_utc,
+)
 from .http_client import SteamApiError, SteamHttpClient, redact_secrets
-from .players import FriendListResult, PlayersClient
 
 logger = logging.getLogger(__name__)
 
-PIPELINE_NAME = "player_friends"
-DEFAULT_LIMIT = 50_000
-DEFAULT_FLUSH_PLAYERS = 500
-DEFAULT_FLUSH_EDGES = 100_000
-DEFAULT_WAVE_SIZE = 5_000
-DEFAULT_INTERVAL_SECONDS = 1.0
-DEFAULT_MAX_RETRIES = 2
-DEFAULT_BASE_BACKOFF_SECONDS = 3.0
-DEFAULT_PROGRESS_INTERVAL_SECONDS = 300.0
-DEFAULT_COOLDOWN_PROBE_SECONDS = 300.0
-DEFAULT_MAX_COOLDOWN_PROBES = 12
+FRIENDS_URL = "https://api.steampowered.com/ISteamUser/GetFriendList/v1/"
+SUMMARIES_URL = "https://api.steampowered.com/ISteamUser/GetPlayerSummaries/v2/"
+OWNED_GAMES_URL = "https://api.steampowered.com/IPlayerService/GetOwnedGames/v1/"
+
+_EDGES_SCHEMA = pa.schema([
+    pa.field("steamid", pa.string(), nullable=False),
+    pa.field("steamid_bucket", pa.int64(), nullable=False),
+    pa.field("friend_steamid", pa.string(), nullable=False),
+    pa.field("relationship", pa.string(), nullable=False),
+    pa.field("friend_since", pa.timestamp("us", tz="UTC"), nullable=True),
+    pa.field("synced_at", pa.timestamp("us", tz="UTC"), nullable=False),
+])
+
+_STATE_SCHEMA = pa.schema([
+    pa.field("steamid", pa.string(), nullable=False),
+    pa.field("steamid_bucket", pa.int64(), nullable=False),
+    pa.field("friends_public", pa.bool_(), nullable=False),
+    pa.field("synced_at", pa.timestamp("us", tz="UTC"), nullable=False),
+])
 
 
-@dataclass(frozen=True)
-class FriendsSyncResult:
-    """Summary returned by a player friends sync execution."""
+def fetch_friend_list(http: SteamHttpClient, steamid: str) -> tuple[bool, list[dict]]:
+    """Fetch a user's friend list. Steam returns HTTP 401 when the friends list is private."""
+    sid = str(steamid).strip()
+    try:
+        payload = http.get_json(FRIENDS_URL, params={"steamid": sid, "relationship": "friend"}, include_key=True)
+    except SteamApiError as exc:
+        if exc.status_code == 401:
+            return False, []
+        raise
+    friendslist = payload.get("friendslist")
+    if not isinstance(friendslist, dict):
+        return False, []
+    edges = [
+        {
+            "steamid": sid,
+            "friend_steamid": str(f["steamid"]).strip(),
+            "relationship": str(f.get("relationship") or "friend").strip(),
+            "friend_since_unix": int(f["friend_since"]) if f.get("friend_since") and int(f["friend_since"]) > 0 else None,
+        }
+        for f in (friendslist.get("friends") or [])
+    ]
+    return True, edges
 
-    run_id: str
-    candidates_fetched: int
-    api_calls: int
-    players_processed: int
-    public_players: int
-    private_players: int
-    friend_edges_merged: int
-    sync_state_updated: int
-    rate_limit_hits: int
-    summaries_probe_status: int | None
-    owned_games_probe_status: int | None
-    interrupted: bool
-    dry_run: bool
+
+def friends_to_arrow_table(edges: list[dict], synced_at: datetime) -> pa.Table:
+    deduped = list({(e["steamid"], e["friend_steamid"]): e for e in edges}.values())
+    return pa.table(
+        {
+            "steamid": [e["steamid"] for e in deduped],
+            "steamid_bucket": [compute_steamid_bucket(e["steamid"]) for e in deduped],
+            "friend_steamid": [e["friend_steamid"] for e in deduped],
+            "relationship": [e["relationship"] for e in deduped],
+            "friend_since": [unix_to_utc(e["friend_since_unix"]) for e in deduped],
+            "synced_at": [synced_at] * len(deduped),
+        },
+        schema=_EDGES_SCHEMA,
+    )
 
 
-def sync_player_friends(
+def friend_states_to_arrow_table(results: list[tuple[str, bool]], synced_at: datetime) -> pa.Table:
+    deduped = list({sid: pub for sid, pub in results}.items())
+    return pa.table(
+        {
+            "steamid": [sid for sid, _ in deduped],
+            "steamid_bucket": [compute_steamid_bucket(sid) for sid, _ in deduped],
+            "friends_public": [pub for _, pub in deduped],
+            "synced_at": [synced_at] * len(deduped),
+        },
+        schema=_STATE_SCHEMA,
+    )
+
+
+def run_friends_sync(
     *,
-    players_client: PlayersClient,
-    players_store: BigQueryPlayersStore | None,
-    run_log: BigQueryRunLog | None = None,
-    candidate_ids: list[str] | None = None,
-    limit: int = DEFAULT_LIMIT,
+    limit: int = 50_000,
     bucket: int | None = None,
     bucket_min: int | None = None,
     bucket_max: int | None = None,
     active_days: int | None = None,
     only_public_profiles: bool = True,
-    flush_players: int = DEFAULT_FLUSH_PLAYERS,
-    flush_edges: int = DEFAULT_FLUSH_EDGES,
-    wave_size: int = DEFAULT_WAVE_SIZE,
+    flush_players: int = 500,
+    flush_edges: int = 100_000,
     max_calls: int | None = None,
     max_minutes: float | None = None,
-    progress_interval_seconds: float = DEFAULT_PROGRESS_INTERVAL_SECONDS,
-    cooldown_probe_seconds: float = DEFAULT_COOLDOWN_PROBE_SECONDS,
-    max_cooldown_probes: int = DEFAULT_MAX_COOLDOWN_PROBES,
+    interval: float = 1.0,
+    adaptive_pacing: bool = False,
+    max_retries: int = 2,
+    cooldown_seconds: float = 300.0,
+    max_cooldown_probes: int = 12,
     probe_owned_games: bool = False,
-    dry_run: bool = False,
-    now_fn: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
-    clock_fn: Callable[[], float] = time.monotonic,
-    sleep_fn: Callable[[float], None] = time.sleep,
-) -> FriendsSyncResult:
-    """Fetch `GetFriendList` per player, flush to BigQuery, and probe scope on HTTP 429."""
+    candidate_ids: list[str] | None = None,
+    env_file: Path | str | None = None,
+    clock_fn=time.monotonic,
+    sleep_fn=time.sleep,
+) -> dict[str, int | bool | None]:
+    project, dataset, staging, location = bq_env(env_file)
+    api_key = os.environ["STEAM_API_KEY"].strip()
+    ds_id = f"{project}.{dataset}"
+    state_tbl = f"{ds_id}.player_sync_state"
+    friends_tbl = f"{ds_id}.player_friends"
+    edges_stg = f"{project}.{staging}.player_friends_staging"
+    state_stg = f"{project}.{staging}.player_friends_state_staging"
+
+    bq = bigquery.Client(project=project, location=location)
+    ensure_datasets(bq, project, dataset, staging, location)
+    ensure_pipeline_runs(bq, ds_id, location)
+    ensure_player_sync_state(bq, ds_id, location)
+    bq.query(f"""
+    CREATE TABLE IF NOT EXISTS `{friends_tbl}` (
+        steamid STRING NOT NULL, steamid_bucket INT64 NOT NULL,
+        friend_steamid STRING NOT NULL, relationship STRING NOT NULL,
+        friend_since TIMESTAMP, first_seen_at TIMESTAMP NOT NULL, last_synced_at TIMESTAMP NOT NULL
+    )
+    PARTITION BY RANGE_BUCKET(steamid_bucket, GENERATE_ARRAY(0, {NUM_STEAMID_BUCKETS}, 1))
+    CLUSTER BY steamid, friend_steamid
+    """, location=location).result()
+
     run_id = uuid.uuid4().hex[:12]
-    started_at = now_fn()
+    started_at = datetime.now(timezone.utc)
     start_clock = clock_fn()
-    last_progress_clock = start_clock
     max_seconds = max_minutes * 60.0 if max_minutes is not None else None
+    sync_mode = f"bucket_{bucket}" if bucket is not None else "unsynced_friends"
+    effective_limit = min(limit, max_calls) if max_calls is not None else limit
+    wave_size = max(flush_players, 5_000)
 
-    if players_store is not None and not dry_run:
-        players_store.ensure_tables()
-    if run_log is not None and not dry_run:
-        run_log.ensure_table()
+    calls = processed = public = private = edges_merged = state_updated = rate_hits = 0
+    summaries_probe: int | None = None
+    interrupted = flush_failed = stop_after_probe = False
+    buf_states: list[tuple[str, bool]] = []
+    buf_edges: list[dict] = []
 
-    effective_limit = limit
-    if max_calls is not None:
-        effective_limit = min(effective_limit, max_calls)
-    effective_wave_size = max(flush_players, wave_size)
-
-    candidates_fetched = 0
-    api_calls = 0
-    players_processed = 0
-    public_players = 0
-    private_players = 0
-    friend_edges_merged = 0
-    sync_state_updated = 0
-    buffered_edges = 0
-    rate_limit_hits = 0
-    summaries_probe_status: int | None = None
-    owned_games_probe_status: int | None = None
-    interrupted = False
-    flush_failed = False
-    budget_stop_logged = False
-    buffer: list[FriendListResult] = []
-
-    def _pacing_str() -> str:
-        pacing = getattr(getattr(players_client, "_http", None), "current_interval_seconds", None)
-        return f" | pacing={pacing:.2f}s" if isinstance(pacing, (int, float)) else ""
-
-    def _budget_exhausted() -> bool:
-        nonlocal budget_stop_logged
-        if players_processed >= effective_limit:
-            return True
-        if max_calls is not None and api_calls >= max_calls:
-            if not budget_stop_logged:
-                logger.info("Reached --max-calls=%d; stopping cleanly.", max_calls)
-                budget_stop_logged = True
-            return True
-        if max_seconds is not None and (clock_fn() - start_clock) >= max_seconds:
-            if not budget_stop_logged:
-                logger.info("Reached --max-minutes=%.1f; stopping cleanly.", max_minutes)
-                budget_stop_logged = True
-            return True
-        return False
-
-    def _maybe_log_progress() -> None:
-        nonlocal last_progress_clock
-        if progress_interval_seconds <= 0:
-            return
-        now_c = clock_fn()
-        if (now_c - last_progress_clock) < progress_interval_seconds:
-            return
-        last_progress_clock = now_c
-        elapsed_s = max(0.001, now_c - start_clock)
-        pub_pct = (100.0 * public_players / players_processed) if players_processed else 0.0
-        total_edges = friend_edges_merged + buffered_edges
-        avg_friends = (total_edges / public_players) if public_players else 0.0
-        logger.info(
-            "[PROGRESS] elapsed=%.1fm | calls=%d (%.2f/s)%s | processed=%d (public=%d (%.1f%%), private=%d) | buffered=%d (%d edges) | total_edges=%d (avg=%.1f)",
-            elapsed_s / 60.0,
-            api_calls,
-            api_calls / elapsed_s,
-            _pacing_str(),
-            players_processed,
-            public_players,
-            pub_pct,
-            private_players,
-            len(buffer),
-            buffered_edges,
-            total_edges,
-            avg_friends,
+    def _exhausted() -> bool:
+        return (
+            processed >= effective_limit
+            or (max_calls is not None and calls >= max_calls)
+            or (max_seconds is not None and (clock_fn() - start_clock) >= max_seconds)
         )
 
     def _flush() -> None:
-        nonlocal friend_edges_merged, sync_state_updated, buffered_edges, flush_failed
-        if not buffer:
-            return
-        if dry_run or players_store is None:
-            logger.info(
-                "[DRY RUN] Would flush %d players (%d friend edges) to BigQuery",
-                len(buffer),
-                buffered_edges,
-            )
-            buffer.clear()
-            buffered_edges = 0
+        nonlocal edges_merged, state_updated, flush_failed
+        if not buf_states:
             return
         try:
-            stats = players_store.flush_friends_results(buffer, synced_at=now_fn())
+            now_ts = datetime.now(timezone.utc)
+            if buf_edges:
+                edge_buckets = sorted({compute_steamid_bucket(e["steamid"]) for e in buf_edges})
+                load_parquet(bq, edges_stg, friends_to_arrow_table(buf_edges, now_ts), location=location)
+                e_job = bq.query(f"""
+                MERGE `{friends_tbl}` T USING `{edges_stg}` S
+                ON T.steamid_bucket = S.steamid_bucket AND T.steamid = S.steamid
+                   AND T.friend_steamid = S.friend_steamid{bucket_filter("T", edge_buckets)}
+                WHEN MATCHED THEN UPDATE SET relationship = S.relationship,
+                    friend_since = COALESCE(S.friend_since, T.friend_since), last_synced_at = S.synced_at
+                WHEN NOT MATCHED THEN INSERT (steamid, steamid_bucket, friend_steamid, relationship, friend_since, first_seen_at, last_synced_at)
+                    VALUES (S.steamid, S.steamid_bucket, S.friend_steamid, S.relationship, S.friend_since, S.synced_at, S.synced_at)
+                """, location=location)
+                e_job.result()
+                edges_merged += int(e_job.num_dml_affected_rows or 0)
+
+            st_buckets = sorted({compute_steamid_bucket(sid) for sid, _ in buf_states})
+            load_parquet(bq, state_stg, friend_states_to_arrow_table(buf_states, now_ts), location=location)
+            s_job = bq.query(f"""
+            MERGE `{state_tbl}` T USING `{state_stg}` S
+            ON T.steamid_bucket = S.steamid_bucket AND T.steamid = S.steamid{bucket_filter("T", st_buckets)}
+            WHEN MATCHED THEN UPDATE SET friends_public = S.friends_public,
+                friends_synced_at = S.synced_at, updated_at = S.synced_at
+            """, location=location)
+            s_job.result()
+            state_updated += int(s_job.num_dml_affected_rows or 0)
+            logger.info("Flushed %d players (%d edges) across %d bucket(s)", len(buf_states), len(buf_edges), len(st_buckets))
+            buf_states.clear()
+            buf_edges.clear()
         except BaseException:
             flush_failed = True
             raise
-        friend_edges_merged += stats.friend_edges_merged
-        sync_state_updated += stats.sync_state_updated
-        elapsed_s = max(0.001, clock_fn() - start_clock)
-        pub_pct = (100.0 * public_players / players_processed) if players_processed else 0.0
-        avg_friends = (friend_edges_merged / public_players) if public_players else 0.0
-        logger.info(
-            "Flushed %d players across %d bucket(s) (edges=+%d, state=%d | elapsed=%.1fm | calls=%d (%.2f/s)%s | total=%d, public=%d (%.1f%%), private=%d, avg_friends=%.1f)",
-            stats.players_flushed,
-            stats.buckets_touched,
-            stats.friend_edges_merged,
-            stats.sync_state_updated,
-            elapsed_s / 60.0,
-            api_calls,
-            api_calls / elapsed_s,
-            _pacing_str(),
-            players_processed,
-            public_players,
-            pub_pct,
-            private_players,
-            avg_friends,
-        )
-        buffer.clear()
-        buffered_edges = 0
 
-    def _run_scope_probes(sid: str) -> None:
-        nonlocal summaries_probe_status, owned_games_probe_status
-        try:
-            players_client.fetch_player_summaries([sid], batch_size=1)
-            summaries_probe_status = 200
-            logger.info(
-                "[RATE_LIMIT] Scope probe: GetPlayerSummaries returned HTTP 200 while GetFriendList is 429 (SEPARATE limit bucket)."
-            )
-        except SteamApiError as probe_exc:
-            summaries_probe_status = probe_exc.status_code
-            logger.warning(
-                "[RATE_LIMIT] Scope probe: GetPlayerSummaries returned HTTP %s while GetFriendList is 429 (SHARED limit bucket!).",
-                probe_exc.status_code,
-            )
-        except Exception as probe_exc:
-            logger.warning(
-                "[RATE_LIMIT] Scope probe (GetPlayerSummaries) failed: %s",
-                redact_secrets(str(probe_exc)),
-            )
-
-        if probe_owned_games:
-            try:
-                players_client.fetch_owned_games(sid, include_played_free_games=True, include_appinfo=False)
-                owned_games_probe_status = 200
-                logger.info(
-                    "[RATE_LIMIT] Scope probe: GetOwnedGames returned HTTP 200 while GetFriendList is 429 (SEPARATE limit bucket)."
-                )
-            except SteamApiError as probe_exc:
-                owned_games_probe_status = probe_exc.status_code
-                logger.warning(
-                    "[RATE_LIMIT] Scope probe: GetOwnedGames returned HTTP %s while GetFriendList is 429 (SHARED limit bucket!).",
-                    probe_exc.status_code,
-                )
-            except Exception as probe_exc:
-                logger.warning(
-                    "[RATE_LIMIT] Scope probe (GetOwnedGames) failed: %s",
-                    redact_secrets(str(probe_exc)),
-                )
-
-    def _record_run(*, status: str, error_message: str | None = None) -> None:
-        if run_log is None or dry_run:
-            return
-        run_log.record_run(
-            PipelineRunRecord(
-                run_id=run_id,
-                pipeline_name=PIPELINE_NAME,
-                sync_mode=f"bucket_{bucket}" if bucket is not None else "unsynced_friends",
-                started_at=started_at,
-                finished_at=now_fn(),
-                status=status,
-                records_fetched=players_processed,
-                records_inserted=friend_edges_merged,
-                records_updated=sync_state_updated,
-                error_message=error_message,
-            )
-        )
-
-    wave_num = 0
-    stop_after_probe = False
     try:
-        while not _budget_exhausted() and not stop_after_probe:
-            wave_num += 1
-            remaining = effective_limit - players_processed
-            wave_limit = min(effective_wave_size, remaining)
-            if wave_limit <= 0:
-                break
-
-            if candidate_ids is not None:
-                steamids = list(dict.fromkeys(str(s).strip() for s in candidate_ids if str(s).strip()))
-                steamids = steamids[:effective_limit]
-            else:
-                assert players_store is not None
-                steamids = players_store.fetch_unsynced_friends_player_ids(
-                    limit=wave_limit,
-                    bucket=bucket,
-                    bucket_min=bucket_min,
-                    bucket_max=bucket_max,
-                    active_days=active_days,
-                    only_public_profiles=only_public_profiles,
-                )
-                logger.info(
-                    "Wave %d: loaded %d unsynced player IDs for GetFriendList (bucket=%s, range=%s..%s, active_days=%s, public_only=%s)",
-                    wave_num,
-                    len(steamids),
-                    bucket if bucket is not None else "all",
-                    bucket_min if bucket_min is not None else "any",
-                    bucket_max if bucket_max is not None else "any",
-                    active_days if active_days is not None else "all",
-                    only_public_profiles,
-                )
-
-            if not steamids:
-                break
-            candidates_fetched += len(steamids)
-
-            for sid in steamids:
-                if _budget_exhausted() or stop_after_probe:
+        with SteamHttpClient(api_key, min_interval_seconds=interval, adaptive_pacing=adaptive_pacing, max_retries=max_retries, base_backoff_seconds=3.0) as http:
+            while not _exhausted() and not stop_after_probe:
+                w_limit = min(wave_size, effective_limit - processed)
+                if w_limit <= 0:
                     break
-
-                lockout_start: float | None = None
-                probes_this_lockout = 0
-                result: FriendListResult | None = None
-                while True:
-                    try:
-                        result = players_client.fetch_friend_list(sid)
-                        if lockout_start is not None:
-                            lockout_min = (clock_fn() - lockout_start) / 60.0
-                            logger.info(
-                                "[RATE_LIMIT] GetFriendList recovered HTTP 200 after %.1fm lockout (%d probe(s))%s",
-                                lockout_min,
-                                probes_this_lockout,
-                                _pacing_str(),
-                            )
-                        break
-                    except SteamApiError as exc:
-                        if exc.status_code != 429:
-                            raise
-                        rate_limit_hits += 1
-                        if lockout_start is None:
-                            lockout_start = clock_fn()
-                            elapsed_m = (lockout_start - start_clock) / 60.0
-                            logger.warning(
-                                "[RATE_LIMIT] GetFriendList HTTP 429 hit at calls=%d (elapsed=%.1fm, steamid=%s); running immediate scope probe before flushing %d buffered players.",
-                                api_calls,
-                                elapsed_m,
-                                sid,
-                                len(buffer),
-                            )
-                            _run_scope_probes(sid)
-                            _flush()
-
-                        if cooldown_probe_seconds <= 0 or max_cooldown_probes <= 0:
-                            logger.info(
-                                "[RATE_LIMIT] Cooldown probing disabled (--cooldown-seconds=%.0f, --max-cooldown-probes=%d); stopping cleanly after probe & flush.",
-                                cooldown_probe_seconds,
-                                max_cooldown_probes,
-                            )
-                            stop_after_probe = True
-                            break
-
-                        probes_this_lockout += 1
-                        if probes_this_lockout > max_cooldown_probes or _budget_exhausted():
-                            logger.error(
-                                "[RATE_LIMIT] Still 429 after %.1fm (%d probes); giving up cleanly.",
-                                (clock_fn() - lockout_start) / 60.0,
-                                probes_this_lockout - 1,
-                            )
-                            raise
-                        logger.warning(
-                            "[RATE_LIMIT] Cooldown probe %d/%d: sleeping %.0fs before retrying steamid=%s",
-                            probes_this_lockout,
-                            max_cooldown_probes,
-                            cooldown_probe_seconds,
-                            sid,
-                        )
-                        sleep_fn(cooldown_probe_seconds)
-
-                if result is None:
-                    break
-
-                api_calls += 1
-                players_processed += 1
-                if result.is_public:
-                    public_players += 1
+                if candidate_ids is not None:
+                    steamids = list(dict.fromkeys(str(s).strip() for s in candidate_ids if str(s).strip()))[:effective_limit]
                 else:
-                    private_players += 1
+                    clauses = ["friends_synced_at IS NULL"]
+                    params = [bigquery.ScalarQueryParameter("limit", "INT64", w_limit)]
+                    if only_public_profiles:
+                        clauses.append("is_profile_public = TRUE")
+                    if bucket is not None:
+                        clauses.append("steamid_bucket = @bucket")
+                        params.append(bigquery.ScalarQueryParameter("bucket", "INT64", bucket))
+                    else:
+                        if bucket_min is not None:
+                            clauses.append("steamid_bucket >= @bucket_min")
+                            params.append(bigquery.ScalarQueryParameter("bucket_min", "INT64", bucket_min))
+                        if bucket_max is not None:
+                            clauses.append("steamid_bucket <= @bucket_max")
+                            params.append(bigquery.ScalarQueryParameter("bucket_max", "INT64", bucket_max))
+                    if active_days is not None:
+                        clauses.append("last_review_at >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL @active_days DAY)")
+                        params.append(bigquery.ScalarQueryParameter("active_days", "INT64", active_days))
+                    rows = bq.query(
+                        f"SELECT steamid FROM `{state_tbl}` WHERE {' AND '.join(clauses)} ORDER BY steamid_bucket ASC, last_review_at DESC NULLS LAST, steamid ASC LIMIT @limit",
+                        job_config=bigquery.QueryJobConfig(query_parameters=params),
+                        location=location,
+                    ).result()
+                    steamids = [str(r["steamid"]) for r in rows]
 
-                buffer.append(result)
-                buffered_edges += len(result.friends)
-                _maybe_log_progress()
+                if not steamids:
+                    break
 
-                if len(buffer) >= flush_players or buffered_edges >= flush_edges:
-                    _flush()
+                for sid in steamids:
+                    if _exhausted() or stop_after_probe:
+                        break
+                    lockout_start = None
+                    probes = 0
+                    fetched_res = None
+                    while True:
+                        try:
+                            fetched_res = fetch_friend_list(http, sid)
+                            break
+                        except SteamApiError as exc:
+                            if exc.status_code != 429:
+                                raise
+                            rate_hits += 1
+                            if lockout_start is None:
+                                lockout_start = clock_fn()
+                                # Probe GetPlayerSummaries BEFORE flushing to check shared vs separate bucket.
+                                try:
+                                    http.get_json(SUMMARIES_URL, params={"steamids": sid}, include_key=True)
+                                    summaries_probe = 200
+                                except SteamApiError as p_exc:
+                                    summaries_probe = p_exc.status_code
+                                if probe_owned_games:
+                                    try:
+                                        http.get_json(OWNED_GAMES_URL, params={"steamid": sid, "format": "json"}, include_key=True)
+                                    except SteamApiError:
+                                        pass
+                                logger.warning("[RATE_LIMIT] GetFriendList 429 at calls=%d (summaries_probe=%s); flushing %d players.", calls, summaries_probe, len(buf_states))
+                                _flush()
+                            if cooldown_seconds <= 0 or max_cooldown_probes <= 0:
+                                stop_after_probe = True
+                                break
+                            probes += 1
+                            if probes > max_cooldown_probes or _exhausted():
+                                raise
+                            sleep_fn(cooldown_seconds)
 
-            if buffer:
+                    if fetched_res is None:
+                        break
+                    is_pub, edges = fetched_res
+                    calls += 1
+                    processed += 1
+                    public += int(is_pub)
+                    private += int(not is_pub)
+                    buf_states.append((sid, is_pub))
+                    if is_pub:
+                        buf_edges.extend(edges)
+                    if len(buf_states) >= flush_players or len(buf_edges) >= flush_edges:
+                        _flush()
+
                 _flush()
-
-            if candidate_ids is not None or dry_run or len(steamids) < wave_limit:
-                break
+                if candidate_ids is not None or len(steamids) < w_limit:
+                    break
     except KeyboardInterrupt:
         interrupted = True
-        logger.warning(
-            "Interrupted (Ctrl+C). Flushing %d buffered players (%d friend edges) before exiting...",
-            len(buffer),
-            buffered_edges,
-        )
+        logger.warning("Interrupted (Ctrl+C); flushing %d buffered players...", len(buf_states))
     except Exception as exc:
-        if buffer and not flush_failed:
+        if buf_states and not flush_failed:
             try:
                 _flush()
-            except Exception as flush_exc:
-                logger.error("Failed to flush buffered friends after error: %s", redact_secrets(str(flush_exc)))
-        try:
-            _record_run(status="FAILED", error_message=redact_secrets(str(exc))[:1000])
-        except Exception as rec_exc:
-            logger.error("Failed to record failed pipeline run: %s", redact_secrets(str(rec_exc)))
+            except Exception as f_exc:
+                logger.error("Failed to flush friends after error: %s", redact_secrets(str(f_exc), api_key))
+        safe_record_failed_run(
+            bq, ds_id, run_id=run_id, pipeline_name="player_friends", sync_mode=sync_mode,
+            started_at=started_at, fetched=processed, inserted=edges_merged, updated=state_updated,
+            error_message=str(exc), secret=api_key, location=location,
+        )
         raise
     finally:
-        if buffer and not flush_failed:
+        if buf_states and not flush_failed:
             _flush()
 
-    _record_run(status="INTERRUPTED" if interrupted else "SUCCESS")
-
-    return FriendsSyncResult(
-        run_id=run_id,
-        candidates_fetched=candidates_fetched,
-        api_calls=api_calls,
-        players_processed=players_processed,
-        public_players=public_players,
-        private_players=private_players,
-        friend_edges_merged=friend_edges_merged,
-        sync_state_updated=sync_state_updated,
-        rate_limit_hits=rate_limit_hits,
-        summaries_probe_status=summaries_probe_status,
-        owned_games_probe_status=owned_games_probe_status,
-        interrupted=interrupted,
-        dry_run=dry_run,
+    record_run(
+        bq, ds_id, run_id=run_id, pipeline_name="player_friends", sync_mode=sync_mode,
+        started_at=started_at, status="INTERRUPTED" if interrupted else "SUCCESS",
+        fetched=processed, inserted=edges_merged, updated=state_updated, location=location,
     )
-
-
-def build_arg_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        description="Sync Steam player friend lists into BigQuery and probe rate-limit scope on HTTP 429."
-    )
-    parser.add_argument(
-        "--env-file",
-        type=Path,
-        default=None,
-        help="Optional path to .env file (defaults to steam/.env).",
-    )
-    parser.add_argument(
-        "--limit",
-        "--max-players",
-        dest="limit",
-        type=int,
-        default=DEFAULT_LIMIT,
-        help=f"Maximum players to process in this run (default: {DEFAULT_LIMIT}).",
-    )
-    parser.add_argument(
-        "--bucket",
-        type=int,
-        default=None,
-        help="Optional single steamid_bucket (0..999) to query (recommended to avoid partition overlap with concurrent jobs).",
-    )
-    parser.add_argument(
-        "--bucket-min",
-        type=int,
-        default=None,
-        help="Optional inclusive minimum steamid_bucket (ignored when --bucket is set).",
-    )
-    parser.add_argument(
-        "--bucket-max",
-        type=int,
-        default=None,
-        help="Optional inclusive maximum steamid_bucket (ignored when --bucket is set).",
-    )
-    parser.add_argument(
-        "--active-days",
-        type=int,
-        default=None,
-        help="Optional filter: only query players who left a review within the last N days.",
-    )
-    parser.add_argument(
-        "--include-private-profiles",
-        action="store_true",
-        help="Also query players whose Steam profile summary is private (default: only public profiles).",
-    )
-    parser.add_argument(
-        "--flush-players",
-        type=int,
-        default=DEFAULT_FLUSH_PLAYERS,
-        help=f"Players buffered before flushing to BigQuery (default: {DEFAULT_FLUSH_PLAYERS}).",
-    )
-    parser.add_argument(
-        "--flush-edges",
-        type=int,
-        default=DEFAULT_FLUSH_EDGES,
-        help=f"Friend edges buffered before flushing to BigQuery (default: {DEFAULT_FLUSH_EDGES}).",
-    )
-    parser.add_argument(
-        "--wave-size",
-        type=int,
-        default=DEFAULT_WAVE_SIZE,
-        help=f"Candidate Steam IDs fetched from BigQuery per wave (default: {DEFAULT_WAVE_SIZE}).",
-    )
-    parser.add_argument(
-        "--max-calls",
-        type=int,
-        default=None,
-        help="Optional cap on GetFriendList API calls before stopping cleanly.",
-    )
-    parser.add_argument(
-        "--max-minutes",
-        type=float,
-        default=None,
-        help="Optional wall-clock runtime budget in minutes before stopping cleanly.",
-    )
-    parser.add_argument(
-        "--interval",
-        type=float,
-        default=DEFAULT_INTERVAL_SECONDS,
-        help=f"Seconds between Steam Web API calls (default: {DEFAULT_INTERVAL_SECONDS}).",
-    )
-    parser.add_argument(
-        "--adaptive-pacing",
-        action="store_true",
-        help="Enable adaptive pacing on HTTP 429 (default: fixed interval for clean rate-limit testing).",
-    )
-    parser.add_argument(
-        "--max-retries",
-        type=int,
-        default=DEFAULT_MAX_RETRIES,
-        help=f"Retry attempts per API call before triggering scope probe (default: {DEFAULT_MAX_RETRIES}; use 0 to probe on the very first 429).",
-    )
-    parser.add_argument(
-        "--cooldown-seconds",
-        type=float,
-        default=DEFAULT_COOLDOWN_PROBE_SECONDS,
-        help=f"Seconds to sleep between cooldown probes after hitting 429 (default: {DEFAULT_COOLDOWN_PROBE_SECONDS}; 0 = stop cleanly after probing & flushing).",
-    )
-    parser.add_argument(
-        "--max-cooldown-probes",
-        type=int,
-        default=DEFAULT_MAX_COOLDOWN_PROBES,
-        help=f"Max cooldown probes before giving up (default: {DEFAULT_MAX_COOLDOWN_PROBES}; 0 = stop cleanly after probing & flushing).",
-    )
-    parser.add_argument(
-        "--probe-owned-games",
-        action="store_true",
-        help="Also fire a 1-call probe to GetOwnedGames when GetFriendList hits 429.",
-    )
-    parser.add_argument(
-        "--steamids",
-        type=str,
-        default=None,
-        help="Optional comma-separated Steam IDs to fetch directly (bypasses BigQuery candidate query).",
-    )
-    parser.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Fetch from Steam API without writing to BigQuery.",
-    )
-    parser.add_argument(
-        "--verbose",
-        action="store_true",
-        help="Enable debug logging.",
-    )
-    return parser
+    logger.info("player_friends %s: calls=%d processed=%d (pub=%d priv=%d) edges=%d state=%d 429s=%d",
+                "INTERRUPTED" if interrupted else "SUCCESS", calls, processed, public, private, edges_merged, state_updated, rate_hits)
+    return {
+        "calls": calls, "processed": processed, "edges": edges_merged, "state_updated": state_updated,
+        "rate_limit_hits": rate_hits, "summaries_probe": summaries_probe, "interrupted": interrupted,
+    }
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_arg_parser().parse_args(argv)
-    logging.basicConfig(
-        level=logging.DEBUG if args.verbose else logging.INFO,
-        format="%(asctime)s %(levelname)s %(name)s - %(message)s",
-    )
-
-    explicit_ids: list[str] | None = None
-    if args.steamids:
-        explicit_ids = [s.strip() for s in args.steamids.split(",") if s.strip()]
-
-    need_bq = (not args.dry_run) or (explicit_ids is None)
-    default_env = Path(__file__).resolve().parents[1] / ".env"
-    env_file = args.env_file if args.env_file is not None else (default_env if default_env.exists() else None)
-
-    settings = Settings.from_env(env_file=env_file, require_bigquery=need_bq)
-
-    players_store: BigQueryPlayersStore | None = None
-    run_log: BigQueryRunLog | None = None
-    if need_bq and settings.gcp_project_id:
-        players_store = BigQueryPlayersStore(
-            project_id=settings.gcp_project_id,
-            dataset=settings.bq_dataset,
-            staging_dataset=settings.bq_staging_dataset,
-            location=settings.bq_location,
-        )
-    if (not args.dry_run) and settings.gcp_project_id:
-        run_log = BigQueryRunLog(
-            project_id=settings.gcp_project_id,
-            dataset=settings.bq_dataset,
-            location=settings.bq_location,
-        )
-
-    with SteamHttpClient(
-        api_key=settings.steam_api_key,
-        min_interval_seconds=args.interval,
-        adaptive_pacing=args.adaptive_pacing,
-        max_retries=args.max_retries,
-        base_backoff_seconds=DEFAULT_BASE_BACKOFF_SECONDS,
-    ) as http_client:
-        players_client = PlayersClient(http_client)
-        result = sync_player_friends(
-            players_client=players_client,
-            players_store=players_store,
-            run_log=run_log,
-            candidate_ids=explicit_ids,
-            limit=args.limit,
-            bucket=args.bucket,
-            bucket_min=args.bucket_min,
-            bucket_max=args.bucket_max,
-            active_days=args.active_days,
-            only_public_profiles=not args.include_private_profiles,
-            flush_players=args.flush_players,
-            flush_edges=args.flush_edges,
-            wave_size=args.wave_size,
-            max_calls=args.max_calls,
-            max_minutes=args.max_minutes,
-            cooldown_probe_seconds=args.cooldown_seconds,
-            max_cooldown_probes=args.max_cooldown_probes,
-            probe_owned_games=args.probe_owned_games,
-            dry_run=args.dry_run,
-        )
-
-    pub_pct = (100.0 * result.public_players / result.players_processed) if result.players_processed else 0.0
-    logger.info(
-        "Player friends sync complete: run_id=%s calls=%d processed=%d (public=%d (%.1f%%), private=%d) edges_merged=%d state_updated=%d rate_limit_hits=%d summaries_probe=%s owned_games_probe=%s interrupted=%s dry_run=%s",
-        result.run_id,
-        result.api_calls,
-        result.players_processed,
-        result.public_players,
-        pub_pct,
-        result.private_players,
-        result.friend_edges_merged,
-        result.sync_state_updated,
-        result.rate_limit_hits,
-        result.summaries_probe_status,
-        result.owned_games_probe_status,
-        result.interrupted,
-        result.dry_run,
+    parser = argparse.ArgumentParser(description="Sync Steam player friend lists into BigQuery.")
+    parser.add_argument("--limit", "--max-players", dest="limit", type=int, default=50_000)
+    parser.add_argument("--bucket", type=int, default=None)
+    parser.add_argument("--bucket-min", type=int, default=None)
+    parser.add_argument("--bucket-max", type=int, default=None)
+    parser.add_argument("--active-days", type=int, default=None)
+    parser.add_argument("--include-private-profiles", action="store_true")
+    parser.add_argument("--flush-players", type=int, default=500)
+    parser.add_argument("--flush-edges", type=int, default=100_000)
+    parser.add_argument("--max-calls", type=int, default=None)
+    parser.add_argument("--max-minutes", type=float, default=None)
+    parser.add_argument("--interval", type=float, default=1.0)
+    parser.add_argument("--adaptive-pacing", action="store_true")
+    parser.add_argument("--max-retries", type=int, default=2)
+    parser.add_argument("--cooldown-seconds", type=float, default=300.0)
+    parser.add_argument("--max-cooldown-probes", type=int, default=12)
+    parser.add_argument("--probe-owned-games", action="store_true")
+    parser.add_argument("--steamids", type=str, default=None)
+    parser.add_argument("--env-file", type=Path, default=None)
+    parser.add_argument("-v", "--verbose", action="store_true")
+    args = parser.parse_args(argv)
+    logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO, format="%(asctime)s %(levelname)s [%(name)s] %(message)s")
+    ids = [s.strip() for s in args.steamids.split(",") if s.strip()] if args.steamids else None
+    run_friends_sync(
+        limit=args.limit, bucket=args.bucket, bucket_min=args.bucket_min, bucket_max=args.bucket_max,
+        active_days=args.active_days, only_public_profiles=not args.include_private_profiles,
+        flush_players=args.flush_players, flush_edges=args.flush_edges, max_calls=args.max_calls,
+        max_minutes=args.max_minutes, interval=args.interval, adaptive_pacing=args.adaptive_pacing,
+        max_retries=args.max_retries, cooldown_seconds=args.cooldown_seconds,
+        max_cooldown_probes=args.max_cooldown_probes, probe_owned_games=args.probe_owned_games,
+        candidate_ids=ids, env_file=args.env_file,
     )
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    raise SystemExit(main())

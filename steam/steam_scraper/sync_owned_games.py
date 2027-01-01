@@ -1,613 +1,417 @@
-"""Resumable Steam player owned-games sync orchestrator and CLI.
-
-Supports a hybrid longitudinal panel + background sweep over `player_sync_state`:
-  - `panel` (default): revisits a deterministic `steamid_bucket` slice (default `0..49`,
-    5% of 90-day active public reviewers) every `--refresh-stale-days` (default 14).
-  - `sweep`: one-time background sweep of unsynced public players outside the panel.
-  - `both`: finishes due panel players first, then spends remaining budget on sweep.
-
-Appends dated snapshots to `steam_player_games_snapshots` and observation headers to
-`steam_player_games_sync_log` (0 query bytes scanned), then bucket-pruned MERGEs
-`owned_games_public`, `owned_games_synced_at`, and `last_played_at` into `player_sync_state`.
-"""
+"""Resumable Steam player owned-games sync (panel + sweep snapshots) into BigQuery."""
 
 from __future__ import annotations
 
 import argparse
+import io
 import logging
+import os
 import sys
 import time
 import uuid
-from collections.abc import Callable
-from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .bq_owned_games_store import (
-    BigQueryOwnedGamesStore,
-    OwnedGamesObservation,
+import pyarrow as pa
+from google.cloud import bigquery
+
+from .bq import (
+    MAX_VALID_UNIX_TS,
+    MIN_VALID_UNIX_TS,
+    bq_env,
+    bucket_filter,
+    check_no_partition_expiration,
+    compute_steamid_bucket,
+    ensure_datasets,
+    ensure_pipeline_runs,
+    ensure_player_sync_state,
+    load_parquet,
+    record_run,
+    safe_record_failed_run,
+    table_to_parquet_buffer,
+    unix_to_utc,
 )
-from .bq_runs import BigQueryRunLog, PipelineRunRecord
-from .config import Settings
 from .http_client import SteamApiError, SteamHttpClient, redact_secrets
-from .players import PlayersClient
 
 logger = logging.getLogger(__name__)
 
-PIPELINE_NAME = "player_owned_games"
-DEFAULT_MODE = "panel"
-DEFAULT_BUCKET_MIN = 0
-DEFAULT_BUCKET_MAX = 49
-DEFAULT_ACTIVE_DAYS = 90
-DEFAULT_REFRESH_STALE_DAYS = 14
-DEFAULT_PLAYER_LIMIT = 100_000
-DEFAULT_FLUSH_PLAYERS = 500
-DEFAULT_FLUSH_ROWS = 150_000
-DEFAULT_WAVE_SIZE = 10_000
-DEFAULT_INTERVAL_SECONDS = 1.0
-DEFAULT_PROGRESS_INTERVAL_SECONDS = 300.0
-DEFAULT_SHORT_RETRIES = 2
-DEFAULT_MAX_RETRIES = 7
-DEFAULT_BASE_BACKOFF_SECONDS = 3.0
-DEFAULT_COOLDOWN_PROBE_SECONDS = 300.0
-DEFAULT_MAX_COOLDOWN_PROBES = 24
+OWNED_GAMES_URL = "https://api.steampowered.com/IPlayerService/GetOwnedGames/v1/"
+SUMMARIES_URL = "https://api.steampowered.com/ISteamUser/GetPlayerSummaries/v2/"
+
+_SNAPSHOTS_SCHEMA = pa.schema([
+    pa.field("dt", pa.date32(), nullable=False),
+    pa.field("snapshot_at", pa.timestamp("us", tz="UTC"), nullable=False),
+    pa.field("steamid", pa.string(), nullable=False),
+    pa.field("steamid_bucket", pa.int64(), nullable=False),
+    pa.field("appid", pa.int64(), nullable=False),
+    pa.field("playtime_forever", pa.int64(), nullable=False),
+    pa.field("playtime_2weeks", pa.int64(), nullable=True),
+    pa.field("playtime_windows_forever", pa.int64(), nullable=False),
+    pa.field("playtime_mac_forever", pa.int64(), nullable=False),
+    pa.field("playtime_linux_forever", pa.int64(), nullable=False),
+    pa.field("playtime_deck_forever", pa.int64(), nullable=False),
+    pa.field("rtime_last_played", pa.timestamp("us", tz="UTC"), nullable=True),
+    pa.field("playtime_disconnected", pa.int64(), nullable=False),
+])
+
+_SYNC_LOG_SCHEMA = pa.schema([
+    pa.field("dt", pa.date32(), nullable=False),
+    pa.field("snapshot_at", pa.timestamp("us", tz="UTC"), nullable=False),
+    pa.field("steamid", pa.string(), nullable=False),
+    pa.field("steamid_bucket", pa.int64(), nullable=False),
+    pa.field("is_public", pa.bool_(), nullable=False),
+    pa.field("game_count", pa.int64(), nullable=False),
+    pa.field("last_played_at", pa.timestamp("us", tz="UTC"), nullable=True),
+])
 
 
-@dataclass(frozen=True)
-class OwnedGamesSyncResult:
-    """Summary returned by a player owned-games sync execution."""
+def fetch_owned_games(http: SteamHttpClient, steamid: str) -> dict:
+    """Fetch a player's owned/played games; empty `{}` response means private Game Details."""
+    sid = str(steamid).strip()
+    resp = http.get_json(
+        OWNED_GAMES_URL,
+        params={"steamid": sid, "include_played_free_games": 1, "include_appinfo": 0, "format": "json"},
+        include_key=True,
+    ).get("response") or {}
+    if "game_count" not in resp and "games" not in resp:
+        return {"steamid": sid, "is_public": False, "game_count": 0, "games": []}
 
-    run_id: str
-    mode: str
-    candidates_fetched: int
-    api_calls: int
-    players_processed: int
-    public_players: int
-    private_players: int
-    game_rows_appended: int
-    sync_state_updated: int
-    interrupted: bool
-    dry_run: bool
+    games = []
+    for g in resp.get("games") or []:
+        rlp = int(g["rtime_last_played"]) if g.get("rtime_last_played") and int(g["rtime_last_played"]) > 0 else None
+        games.append({
+            "steamid": sid,
+            "appid": int(g["appid"]),
+            "playtime_forever": int(g.get("playtime_forever") or 0),
+            "playtime_2weeks": int(g["playtime_2weeks"]) if g.get("playtime_2weeks") not in (None, "") else None,
+            "playtime_windows_forever": int(g.get("playtime_windows_forever") or 0),
+            "playtime_mac_forever": int(g.get("playtime_mac_forever") or 0),
+            "playtime_linux_forever": int(g.get("playtime_linux_forever") or 0),
+            "playtime_deck_forever": int(g.get("playtime_deck_forever") or 0),
+            "rtime_last_played_unix": rlp,
+            "playtime_disconnected": int(g.get("playtime_disconnected") or 0),
+        })
+    gc = int(resp["game_count"]) if resp.get("game_count") not in (None, "") else len(games)
+    return {"steamid": sid, "is_public": True, "game_count": gc, "games": games}
 
 
-def sync_player_owned_games(
+def observations_to_tables(observations: list[tuple[dict, datetime]]) -> tuple[pa.Table, pa.Table]:
+    """Build `(snapshots_table, sync_log_table)` deduping latest observation per steamid."""
+    deduped = list({obs[0]["steamid"]: obs for obs in observations}.values())
+
+    snap_rows: list[tuple[datetime, int, dict]] = []
+    for res, snap_at in deduped:
+        if not res["is_public"] or not res["games"]:
+            continue
+        bkt = compute_steamid_bucket(res["steamid"])
+        by_app = {g["appid"]: g for g in res["games"]}
+        for g in by_app.values():
+            snap_rows.append((snap_at, bkt, g))
+
+    snap_tbl = pa.table(
+        {
+            "dt": [s.date() for s, _, _ in snap_rows],
+            "snapshot_at": [s for s, _, _ in snap_rows],
+            "steamid": [g["steamid"] for _, _, g in snap_rows],
+            "steamid_bucket": [b for _, b, _ in snap_rows],
+            "appid": [g["appid"] for _, _, g in snap_rows],
+            "playtime_forever": [g["playtime_forever"] for _, _, g in snap_rows],
+            "playtime_2weeks": [g["playtime_2weeks"] for _, _, g in snap_rows],
+            "playtime_windows_forever": [g["playtime_windows_forever"] for _, _, g in snap_rows],
+            "playtime_mac_forever": [g["playtime_mac_forever"] for _, _, g in snap_rows],
+            "playtime_linux_forever": [g["playtime_linux_forever"] for _, _, g in snap_rows],
+            "playtime_deck_forever": [g["playtime_deck_forever"] for _, _, g in snap_rows],
+            "rtime_last_played": [unix_to_utc(g["rtime_last_played_unix"]) for _, _, g in snap_rows],
+            "playtime_disconnected": [g["playtime_disconnected"] for _, _, g in snap_rows],
+        },
+        schema=_SNAPSHOTS_SCHEMA,
+    )
+
+    def _max_played(games: list[dict]) -> datetime | None:
+        valid = [g["rtime_last_played_unix"] for g in games if g["rtime_last_played_unix"] and MIN_VALID_UNIX_TS <= g["rtime_last_played_unix"] <= MAX_VALID_UNIX_TS]
+        return datetime.fromtimestamp(max(valid), tz=timezone.utc) if valid else None
+
+    log_tbl = pa.table(
+        {
+            "dt": [snap.date() for _, snap in deduped],
+            "snapshot_at": [snap for _, snap in deduped],
+            "steamid": [res["steamid"] for res, _ in deduped],
+            "steamid_bucket": [compute_steamid_bucket(res["steamid"]) for res, _ in deduped],
+            "is_public": [res["is_public"] for res, _ in deduped],
+            "game_count": [res["game_count"] for res, _ in deduped],
+            "last_played_at": [_max_played(res["games"]) if res["is_public"] else None for res, _ in deduped],
+        },
+        schema=_SYNC_LOG_SCHEMA,
+    )
+    return snap_tbl, log_tbl
+
+
+def _ensure_tables(bq: bigquery.Client, ds_id: str, location: str) -> None:
+    ensure_player_sync_state(bq, ds_id, location)
+    bq.query(f"""
+    CREATE TABLE IF NOT EXISTS `{ds_id}.player_games_snapshots` (
+        dt DATE NOT NULL, snapshot_at TIMESTAMP NOT NULL, steamid STRING NOT NULL,
+        steamid_bucket INT64 NOT NULL, appid INT64 NOT NULL, playtime_forever INT64 NOT NULL,
+        playtime_2weeks INT64, playtime_windows_forever INT64 NOT NULL,
+        playtime_mac_forever INT64 NOT NULL, playtime_linux_forever INT64 NOT NULL,
+        playtime_deck_forever INT64 NOT NULL, rtime_last_played TIMESTAMP,
+        playtime_disconnected INT64 NOT NULL
+    ) PARTITION BY dt CLUSTER BY steamid, appid
+    """, location=location).result()
+    bq.query(f"""
+    CREATE TABLE IF NOT EXISTS `{ds_id}.player_games_sync_log` (
+        dt DATE NOT NULL, snapshot_at TIMESTAMP NOT NULL, steamid STRING NOT NULL,
+        steamid_bucket INT64 NOT NULL, is_public BOOL NOT NULL, game_count INT64 NOT NULL,
+        last_played_at TIMESTAMP
+    ) PARTITION BY dt CLUSTER BY steamid
+    """, location=location).result()
+    check_no_partition_expiration(bq, [f"{ds_id}.player_games_snapshots", f"{ds_id}.player_games_sync_log"])
+
+
+def run_owned_games_sync(
     *,
-    players_client: PlayersClient,
-    owned_store: BigQueryOwnedGamesStore | None,
-    run_log: BigQueryRunLog | None = None,
-    mode: str = DEFAULT_MODE,
-    candidate_ids: list[str] | None = None,
-    bucket_min: int = DEFAULT_BUCKET_MIN,
-    bucket_max: int = DEFAULT_BUCKET_MAX,
-    active_days: int | None = DEFAULT_ACTIVE_DAYS,
-    refresh_stale_days: int = DEFAULT_REFRESH_STALE_DAYS,
-    limit: int = DEFAULT_PLAYER_LIMIT,
-    flush_players: int = DEFAULT_FLUSH_PLAYERS,
-    flush_rows: int = DEFAULT_FLUSH_ROWS,
-    wave_size: int | None = None,
+    mode: str = "panel",
+    bucket_min: int = 0,
+    bucket_max: int = 49,
+    active_days: int | None = 90,
+    refresh_stale_days: int = 14,
+    limit: int = 100_000,
+    flush_players: int = 500,
+    flush_rows: int = 150_000,
     max_calls: int | None = None,
     max_minutes: float | None = None,
-    progress_interval_seconds: float = DEFAULT_PROGRESS_INTERVAL_SECONDS,
-    cooldown_probe_seconds: float = DEFAULT_COOLDOWN_PROBE_SECONDS,
-    max_cooldown_probes: int = DEFAULT_MAX_COOLDOWN_PROBES,
-    dry_run: bool = False,
-    now_fn: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
-    clock_fn: Callable[[], float] = time.monotonic,
-    sleep_fn: Callable[[float], None] = time.sleep,
-) -> OwnedGamesSyncResult:
-    """Fetch `GetOwnedGames` for panel/sweep players and persist dated BigQuery snapshots."""
+    interval: float = 1.0,
+    cooldown_seconds: float = 300.0,
+    max_cooldown_probes: int = 24,
+    candidate_ids: list[str] | None = None,
+    env_file: Path | str | None = None,
+    clock_fn=time.monotonic,
+    sleep_fn=time.sleep,
+) -> dict[str, int | bool]:
+    project, dataset, staging, location = bq_env(env_file)
+    api_key = os.environ["STEAM_API_KEY"].strip()
+    ds_id = f"{project}.{dataset}"
+    state_tbl = f"{ds_id}.player_sync_state"
+    snaps_tbl = f"{ds_id}.player_games_snapshots"
+    log_tbl = f"{ds_id}.player_games_sync_log"
+    state_stg = f"{project}.{staging}.player_games_state_staging"
+
+    bq = bigquery.Client(project=project, location=location)
+    ensure_datasets(bq, project, dataset, staging, location)
+    ensure_pipeline_runs(bq, ds_id, location)
+    _ensure_tables(bq, ds_id, location)
+
     run_id = uuid.uuid4().hex[:12]
-    started_at = now_fn()
+    started_at = datetime.now(timezone.utc)
     start_clock = clock_fn()
-    last_progress_clock = start_clock
     max_seconds = max_minutes * 60.0 if max_minutes is not None else None
-
-    if owned_store is not None and not dry_run:
-        owned_store.ensure_tables()
-    if run_log is not None and not dry_run:
-        run_log.ensure_table()
-
     effective_limit = min(limit, max_calls) if max_calls is not None else limit
-    effective_wave_size = max(flush_players, wave_size or DEFAULT_WAVE_SIZE)
+    wave_size = max(flush_players, 10_000)
 
-    candidates_fetched = 0
-    api_calls = 0
-    players_processed = 0
-    public_players = 0
-    private_players = 0
-    game_rows_appended = 0
-    sync_state_updated = 0
-    interrupted = False
-    flush_failed = False
+    calls = processed = public = private = games_appended = state_updated = 0
+    interrupted = flush_failed = False
+    buf: list[tuple[dict, datetime]] = []
+    buf_games = 0
 
-    buffer: list[OwnedGamesObservation] = []
-    buffered_game_rows = 0
-    budget_stop_logged = False
-
-    def _pacing_str() -> str:
-        pacing = getattr(getattr(players_client, "_http", None), "current_interval_seconds", None)
-        return f" | pacing={pacing:.2f}s" if isinstance(pacing, (int, float)) else ""
-
-    def _budget_exhausted() -> bool:
-        nonlocal budget_stop_logged
-        if players_processed >= effective_limit:
-            return True
-        if max_calls is not None and api_calls >= max_calls:
-            if not budget_stop_logged:
-                logger.info("Reached --max-calls=%d; stopping cleanly.", max_calls)
-                budget_stop_logged = True
-            return True
-        if max_seconds is not None and (clock_fn() - start_clock) >= max_seconds:
-            if not budget_stop_logged:
-                logger.info("Reached --max-minutes=%.1f; stopping cleanly.", max_minutes)
-                budget_stop_logged = True
-            return True
-        return False
-
-    def _maybe_log_progress() -> None:
-        nonlocal last_progress_clock
-        if progress_interval_seconds <= 0:
-            return
-        now_c = clock_fn()
-        if (now_c - last_progress_clock) < progress_interval_seconds:
-            return
-        last_progress_clock = now_c
-        elapsed_s = max(0.001, now_c - start_clock)
-        pub_pct = (100.0 * public_players / players_processed) if players_processed else 0.0
-        logger.info(
-            "[PROGRESS] elapsed=%.1fm | calls=%d (%.2f/s)%s | processed=%d (public=%d (%.1f%%), private=%d) | buffered=%d (%d games) | total_games=%d",
-            elapsed_s / 60.0,
-            api_calls,
-            api_calls / elapsed_s,
-            _pacing_str(),
-            players_processed,
-            public_players,
-            pub_pct,
-            private_players,
-            len(buffer),
-            buffered_game_rows,
-            game_rows_appended + buffered_game_rows,
+    def _exhausted() -> bool:
+        return (
+            processed >= effective_limit
+            or (max_calls is not None and calls >= max_calls)
+            or (max_seconds is not None and (clock_fn() - start_clock) >= max_seconds)
         )
 
     def _flush() -> None:
-        nonlocal game_rows_appended, sync_state_updated, buffered_game_rows, flush_failed
-        if not buffer:
-            return
-        if dry_run or owned_store is None:
-            logger.info(
-                "[DRY RUN] Would flush %d players (%d game rows) to BigQuery",
-                len(buffer),
-                buffered_game_rows,
-            )
-            buffer.clear()
-            buffered_game_rows = 0
+        nonlocal games_appended, state_updated, buf_games, flush_failed
+        if not buf:
             return
         try:
-            stats = owned_store.flush_owned_games_batch(buffer)
+            buckets = sorted({compute_steamid_bucket(res["steamid"]) for res, _ in buf})
+            snap_tbl, log_arrow = observations_to_tables(buf)
+            if snap_tbl.num_rows > 0:
+                load_parquet(bq, snaps_tbl, snap_tbl, write_disposition="WRITE_APPEND", location=location)
+                games_appended += snap_tbl.num_rows
+
+            log_bytes = table_to_parquet_buffer(log_arrow).getvalue()
+            for target_tbl, disp in ((log_tbl, "WRITE_APPEND"), (state_stg, "WRITE_TRUNCATE")):
+                bq.load_table_from_file(
+                    io.BytesIO(log_bytes), target_tbl,
+                    job_config=bigquery.LoadJobConfig(source_format="PARQUET", write_disposition=disp),
+                    location=location,
+                ).result()
+
+            m_job = bq.query(f"""
+            MERGE `{state_tbl}` T USING `{state_stg}` S
+            ON T.steamid_bucket = S.steamid_bucket AND T.steamid = S.steamid{bucket_filter("T", buckets)}
+            WHEN MATCHED THEN UPDATE SET
+                owned_games_public = S.is_public, owned_games_synced_at = S.snapshot_at,
+                last_played_at = COALESCE(S.last_played_at, T.last_played_at), updated_at = S.snapshot_at
+            WHEN NOT MATCHED THEN INSERT (
+                steamid, steamid_bucket, first_source, sources, review_count, found_in_api,
+                is_profile_public, owned_games_public, last_played_at, owned_games_synced_at, first_seen_at, updated_at
+            ) VALUES (
+                S.steamid, S.steamid_bucket, 'direct', ['direct'], 0, TRUE,
+                S.is_public, S.is_public, S.last_played_at, S.snapshot_at, S.snapshot_at, S.snapshot_at
+            )
+            """, location=location)
+            m_job.result()
+            state_updated += int(m_job.num_dml_affected_rows or 0)
+            logger.info("Flushed %d players (+%d games) across %d bucket(s)", len(buf), snap_tbl.num_rows, len(buckets))
+            buf.clear()
+            buf_games = 0
         except BaseException:
             flush_failed = True
             raise
-        game_rows_appended += stats.game_rows_appended
-        sync_state_updated += stats.sync_state_updated
-        elapsed_s = max(0.001, clock_fn() - start_clock)
-        pub_pct = (100.0 * public_players / players_processed) if players_processed else 0.0
-        avg_games = (game_rows_appended / public_players) if public_players else 0.0
-        logger.info(
-            "Flushed %d players across %d bucket(s) (games=+%d, state=%d | elapsed=%.1fm | calls=%d (%.2f/s)%s | total=%d, public=%d (%.1f%%), private=%d, avg_games=%.1f)",
-            stats.players_flushed,
-            stats.buckets_touched,
-            stats.game_rows_appended,
-            stats.sync_state_updated,
-            elapsed_s / 60.0,
-            api_calls,
-            api_calls / elapsed_s,
-            _pacing_str(),
-            players_processed,
-            public_players,
-            pub_pct,
-            private_players,
-            avg_games,
-        )
-        buffer.clear()
-        buffered_game_rows = 0
-
-    def _record_run(*, status: str, error_message: str | None = None) -> None:
-        if run_log is None or dry_run:
-            return
-        run_log.record_run(
-            PipelineRunRecord(
-                run_id=run_id,
-                pipeline_name=PIPELINE_NAME,
-                sync_mode=mode,
-                started_at=started_at,
-                finished_at=now_fn(),
-                status=status,
-                records_fetched=players_processed,
-                records_inserted=game_rows_appended,
-                records_updated=sync_state_updated,
-                error_message=error_message,
-            )
-        )
-
-    def _run_phase(phase: str) -> None:
-        nonlocal candidates_fetched, api_calls, players_processed, public_players, private_players, buffered_game_rows
-        wave_num = 0
-        while not _budget_exhausted():
-            wave_num += 1
-            remaining = effective_limit - players_processed
-            wave_limit = min(effective_wave_size, remaining)
-            if wave_limit <= 0:
-                break
-
-            if candidate_ids is not None:
-                steamids = list(dict.fromkeys(str(s).strip() for s in candidate_ids if str(s).strip()))
-                steamids = steamids[:effective_limit]
-            else:
-                assert owned_store is not None
-                if phase == "panel":
-                    steamids = owned_store.fetch_panel_player_ids(
-                        limit=wave_limit,
-                        bucket_min=bucket_min,
-                        bucket_max=bucket_max,
-                        active_days=active_days,
-                        refresh_stale_days=refresh_stale_days,
-                    )
-                    logger.info(
-                        "Panel wave %d: loaded %d due player IDs (buckets=%d..%d, active_days=%s, stale=%dd)",
-                        wave_num,
-                        len(steamids),
-                        bucket_min,
-                        bucket_max,
-                        active_days if active_days else "all",
-                        refresh_stale_days,
-                    )
-                else:
-                    steamids = owned_store.fetch_sweep_player_ids(
-                        limit=wave_limit,
-                        exclude_bucket_min=bucket_min,
-                        exclude_bucket_max=bucket_max,
-                        active_days=active_days,
-                    )
-                    logger.info(
-                        "Sweep wave %d: loaded %d unsynced player IDs (excluding buckets=%d..%d, active_days=%s)",
-                        wave_num,
-                        len(steamids),
-                        bucket_min,
-                        bucket_max,
-                        active_days if active_days else "all",
-                    )
-
-            if not steamids:
-                break
-            candidates_fetched += len(steamids)
-
-            for sid in steamids:
-                if _budget_exhausted():
-                    break
-
-                lockout_start: float | None = None
-                probes_this_lockout = 0
-                while True:
-                    try:
-                        result = players_client.fetch_owned_games(
-                            sid,
-                            include_played_free_games=True,
-                            include_appinfo=False,
-                        )
-                        if lockout_start is not None:
-                            lockout_min = (clock_fn() - lockout_start) / 60.0
-                            logger.info(
-                                "[RATE_LIMIT] GetOwnedGames recovered HTTP 200 after %.1fm lockout (%d probe(s))%s",
-                                lockout_min,
-                                probes_this_lockout,
-                                _pacing_str(),
-                            )
-                        break
-                    except SteamApiError as exc:
-                        if exc.status_code != 429 or cooldown_probe_seconds <= 0:
-                            raise
-                        if lockout_start is None:
-                            lockout_start = clock_fn()
-                            elapsed_m = (lockout_start - start_clock) / 60.0
-                            logger.warning(
-                                "[RATE_LIMIT] Hard 429 wall hit at calls=%d (elapsed=%.1fm, steamid=%s); flushing %d buffered players before probing.",
-                                api_calls,
-                                elapsed_m,
-                                sid,
-                                len(buffer),
-                            )
-                            _flush()
-                            try:
-                                players_client.fetch_player_summaries([sid], batch_size=1)
-                                logger.info(
-                                    "[RATE_LIMIT] Scope probe: GetPlayerSummaries returned HTTP 200 while GetOwnedGames is 429 (endpoint-specific limit)."
-                                )
-                            except SteamApiError as probe_exc:
-                                logger.warning(
-                                    "[RATE_LIMIT] Scope probe: GetPlayerSummaries returned HTTP %s while GetOwnedGames is 429 (key/IP-wide limit).",
-                                    probe_exc.status_code,
-                                )
-                            except Exception as probe_exc:
-                                logger.warning(
-                                    "[RATE_LIMIT] Scope probe failed: %s",
-                                    redact_secrets(str(probe_exc)),
-                                )
-
-                        probes_this_lockout += 1
-                        if probes_this_lockout > max_cooldown_probes or _budget_exhausted():
-                            logger.error(
-                                "[RATE_LIMIT] Still 429 after %.1fm (%d probes); giving up cleanly.",
-                                (clock_fn() - lockout_start) / 60.0,
-                                probes_this_lockout - 1,
-                            )
-                            raise
-                        logger.warning(
-                            "[RATE_LIMIT] Cooldown probe %d/%d: sleeping %.0fs before retrying steamid=%s",
-                            probes_this_lockout,
-                            max_cooldown_probes,
-                            cooldown_probe_seconds,
-                            sid,
-                        )
-                        sleep_fn(cooldown_probe_seconds)
-
-                api_calls += 1
-                players_processed += 1
-                if result.is_public:
-                    public_players += 1
-                else:
-                    private_players += 1
-
-                buffer.append(OwnedGamesObservation(result=result, snapshot_at=now_fn()))
-                buffered_game_rows += len(result.games)
-                _maybe_log_progress()
-
-                if len(buffer) >= flush_players or buffered_game_rows >= flush_rows:
-                    _flush()
-
-            # Flush wave remainder so next wave query sees updated `owned_games_synced_at`.
-            if buffer:
-                _flush()
-
-            if candidate_ids is not None or dry_run or len(steamids) < wave_limit:
-                break
 
     phases = ["panel"] if candidate_ids is not None else (["panel", "sweep"] if mode == "both" else [mode])
+    short_retries = 2 if cooldown_seconds > 0 else 7
     try:
-        for phase in phases:
-            if _budget_exhausted():
-                break
-            _run_phase(phase)
+        with SteamHttpClient(api_key, min_interval_seconds=interval, max_retries=short_retries, base_backoff_seconds=3.0) as http:
+            for phase in phases:
+                while not _exhausted():
+                    w_limit = min(wave_size, effective_limit - processed)
+                    if w_limit <= 0:
+                        break
+                    if candidate_ids is not None:
+                        steamids = list(dict.fromkeys(str(s).strip() for s in candidate_ids if str(s).strip()))[:effective_limit]
+                    elif phase == "panel":
+                        params = [
+                            bigquery.ScalarQueryParameter("bucket_min", "INT64", bucket_min),
+                            bigquery.ScalarQueryParameter("bucket_max", "INT64", bucket_max),
+                            bigquery.ScalarQueryParameter("stale_days", "INT64", refresh_stale_days),
+                            bigquery.ScalarQueryParameter("limit", "INT64", w_limit),
+                        ]
+                        if active_days and active_days > 0:
+                            enroll = "(owned_games_synced_at IS NULL AND last_review_at >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL @active_days DAY))"
+                            params.append(bigquery.ScalarQueryParameter("active_days", "INT64", active_days))
+                        else:
+                            enroll = "owned_games_synced_at IS NULL"
+                        rows = bq.query(f"""
+                        SELECT steamid FROM `{state_tbl}`
+                        WHERE steamid_bucket BETWEEN @bucket_min AND @bucket_max
+                          AND is_profile_public = TRUE AND (owned_games_public IS NULL OR owned_games_public = TRUE)
+                          AND ({enroll} OR (owned_games_public = TRUE AND owned_games_synced_at < TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL @stale_days DAY)))
+                        ORDER BY steamid_bucket ASC, owned_games_synced_at ASC NULLS FIRST, last_review_at DESC NULLS LAST, steamid ASC
+                        LIMIT @limit
+                        """, job_config=bigquery.QueryJobConfig(query_parameters=params), location=location).result()
+                        steamids = [str(r["steamid"]) for r in rows]
+                    else:
+                        clauses = ["is_profile_public = TRUE", "(owned_games_public IS NULL OR owned_games_public = TRUE)", "owned_games_synced_at IS NULL",
+                                   "NOT (steamid_bucket BETWEEN @ex_min AND @ex_max)"]
+                        params = [
+                            bigquery.ScalarQueryParameter("ex_min", "INT64", bucket_min),
+                            bigquery.ScalarQueryParameter("ex_max", "INT64", bucket_max),
+                            bigquery.ScalarQueryParameter("limit", "INT64", w_limit),
+                        ]
+                        if active_days and active_days > 0:
+                            clauses.append("last_review_at >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL @active_days DAY)")
+                            params.append(bigquery.ScalarQueryParameter("active_days", "INT64", active_days))
+                        rows = bq.query(
+                            f"SELECT steamid FROM `{state_tbl}` WHERE {' AND '.join(clauses)} ORDER BY steamid_bucket ASC, last_review_at DESC NULLS LAST, steamid ASC LIMIT @limit",
+                            job_config=bigquery.QueryJobConfig(query_parameters=params), location=location,
+                        ).result()
+                        steamids = [str(r["steamid"]) for r in rows]
+
+                    if not steamids:
+                        break
+
+                    for sid in steamids:
+                        if _exhausted():
+                            break
+                        lockout_start = None
+                        probes = 0
+                        while True:
+                            try:
+                                res = fetch_owned_games(http, sid)
+                                break
+                            except SteamApiError as exc:
+                                if exc.status_code != 429 or cooldown_seconds <= 0:
+                                    raise
+                                if lockout_start is None:
+                                    lockout_start = clock_fn()
+                                    logger.warning("[RATE_LIMIT] Hard 429 wall at calls=%d; flushing %d players and probing scope.", calls, len(buf))
+                                    _flush()
+                                    try:
+                                        http.get_json(SUMMARIES_URL, params={"steamids": sid}, include_key=True)
+                                    except SteamApiError:
+                                        pass
+                                probes += 1
+                                if probes > max_cooldown_probes or _exhausted():
+                                    raise
+                                sleep_fn(cooldown_seconds)
+
+                        calls += 1
+                        processed += 1
+                        public += int(res["is_public"])
+                        private += int(not res["is_public"])
+                        buf.append((res, datetime.now(timezone.utc)))
+                        buf_games += len(res["games"])
+                        if len(buf) >= flush_players or buf_games >= flush_rows:
+                            _flush()
+
+                    _flush()
+                    if candidate_ids is not None or len(steamids) < w_limit:
+                        break
     except KeyboardInterrupt:
         interrupted = True
-        logger.warning(
-            "Interrupted (Ctrl+C). Flushing %d buffered players (%d game rows) before exiting...",
-            len(buffer),
-            buffered_game_rows,
-        )
+        logger.warning("Interrupted (Ctrl+C); flushing %d buffered players...", len(buf))
     except Exception as exc:
-        if buffer and not flush_failed:
+        if buf and not flush_failed:
             try:
                 _flush()
-            except Exception as flush_exc:
-                logger.error("Failed to flush buffered owned games after error: %s", redact_secrets(str(flush_exc)))
-        try:
-            _record_run(status="FAILED", error_message=redact_secrets(str(exc))[:1000])
-        except Exception as rec_exc:
-            logger.error("Failed to record failed pipeline run: %s", redact_secrets(str(rec_exc)))
+            except Exception as f_exc:
+                logger.error("Failed to flush owned games after error: %s", redact_secrets(str(f_exc), api_key))
+        safe_record_failed_run(
+            bq, ds_id, run_id=run_id, pipeline_name="player_owned_games", sync_mode=mode,
+            started_at=started_at, fetched=processed, inserted=games_appended, updated=state_updated,
+            error_message=str(exc), secret=api_key, location=location,
+        )
         raise
     finally:
-        if buffer and not flush_failed:
+        if buf and not flush_failed:
             _flush()
 
-    _record_run(status="INTERRUPTED" if interrupted else "SUCCESS")
-
-    return OwnedGamesSyncResult(
-        run_id=run_id,
-        mode=mode,
-        candidates_fetched=candidates_fetched,
-        api_calls=api_calls,
-        players_processed=players_processed,
-        public_players=public_players,
-        private_players=private_players,
-        game_rows_appended=game_rows_appended,
-        sync_state_updated=sync_state_updated,
-        interrupted=interrupted,
-        dry_run=dry_run,
+    record_run(
+        bq, ds_id, run_id=run_id, pipeline_name="player_owned_games", sync_mode=mode,
+        started_at=started_at, status="INTERRUPTED" if interrupted else "SUCCESS",
+        fetched=processed, inserted=games_appended, updated=state_updated, location=location,
     )
-
-
-def build_arg_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        description="Sync Steam player owned-games snapshots into BigQuery (hybrid panel + sweep)."
-    )
-    parser.add_argument(
-        "--mode",
-        choices=["panel", "sweep", "both"],
-        default=DEFAULT_MODE,
-        help=f"Sync mode: 'panel', 'sweep', or 'both' (default: {DEFAULT_MODE}).",
-    )
-    parser.add_argument(
-        "--bucket-min",
-        type=int,
-        default=DEFAULT_BUCKET_MIN,
-        help=f"Panel start steamid_bucket inclusive (default: {DEFAULT_BUCKET_MIN}).",
-    )
-    parser.add_argument(
-        "--bucket-max",
-        type=int,
-        default=DEFAULT_BUCKET_MAX,
-        help=f"Panel end steamid_bucket inclusive (default: {DEFAULT_BUCKET_MAX}).",
-    )
-    parser.add_argument(
-        "--active-days",
-        type=int,
-        default=DEFAULT_ACTIVE_DAYS,
-        help=f"Only include players with last_review_at within N days; 0 = all (default: {DEFAULT_ACTIVE_DAYS}).",
-    )
-    parser.add_argument(
-        "--refresh-stale-days",
-        type=int,
-        default=DEFAULT_REFRESH_STALE_DAYS,
-        help=f"Panel revisit cadence in days for owned_games_public=TRUE players (default: {DEFAULT_REFRESH_STALE_DAYS}).",
-    )
-    parser.add_argument(
-        "--limit",
-        "--max-players",
-        dest="limit",
-        type=int,
-        default=DEFAULT_PLAYER_LIMIT,
-        help=f"Maximum number of players to sync in this run (default: {DEFAULT_PLAYER_LIMIT}).",
-    )
-    parser.add_argument(
-        "--flush-players",
-        type=int,
-        default=DEFAULT_FLUSH_PLAYERS,
-        help=f"Flush after this many players buffered (default: {DEFAULT_FLUSH_PLAYERS}).",
-    )
-    parser.add_argument(
-        "--flush-rows",
-        type=int,
-        default=DEFAULT_FLUSH_ROWS,
-        help=f"Flush early if this many game rows are buffered (default: {DEFAULT_FLUSH_ROWS}).",
-    )
-    parser.add_argument(
-        "--max-calls",
-        type=int,
-        default=None,
-        help="Maximum GetOwnedGames API calls (1 player/call).",
-    )
-    parser.add_argument(
-        "--max-minutes",
-        type=float,
-        default=None,
-        help="Maximum wall-clock runtime in minutes before flushing and exiting.",
-    )
-    parser.add_argument(
-        "--interval",
-        type=float,
-        default=DEFAULT_INTERVAL_SECONDS,
-        help=f"Initial minimum seconds between API requests (adaptive pacing enabled; default: {DEFAULT_INTERVAL_SECONDS}).",
-    )
-    parser.add_argument(
-        "--cooldown-seconds",
-        type=float,
-        default=DEFAULT_COOLDOWN_PROBE_SECONDS,
-        help=f"Seconds to sleep between gentle 429 recovery probes after flushing (0 = disable; default: {int(DEFAULT_COOLDOWN_PROBE_SECONDS)}).",
-    )
-    parser.add_argument(
-        "--max-cooldown-probes",
-        type=int,
-        default=DEFAULT_MAX_COOLDOWN_PROBES,
-        help=f"Maximum consecutive cooldown probes before exiting (default: {DEFAULT_MAX_COOLDOWN_PROBES}).",
-    )
-    parser.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Fetch from Steam API without writing to BigQuery.",
-    )
-    parser.add_argument(
-        "--steamids",
-        type=str,
-        default=None,
-        help="Optional comma-separated Steam IDs to fetch directly (useful for smoke tests).",
-    )
-    parser.add_argument(
-        "--env-file",
-        type=Path,
-        default=None,
-        help="Optional path to .env file.",
-    )
-    parser.add_argument(
-        "--log-level",
-        default="INFO",
-        choices=["DEBUG", "INFO", "WARNING", "ERROR"],
-        help="Logging verbosity (default: INFO).",
-    )
-    return parser
+    logger.info("player_owned_games %s: calls=%d processed=%d (pub=%d priv=%d) games=%d state=%d",
+                "INTERRUPTED" if interrupted else "SUCCESS", calls, processed, public, private, games_appended, state_updated)
+    return {"calls": calls, "processed": processed, "games": games_appended, "state_updated": state_updated, "interrupted": interrupted}
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_arg_parser().parse_args(argv)
-    logging.basicConfig(
-        level=getattr(logging, args.log_level),
-        format="%(asctime)s %(levelname)s %(name)s - %(message)s",
+    parser = argparse.ArgumentParser(description="Sync Steam player owned-games snapshots into BigQuery.")
+    parser.add_argument("--mode", choices=["panel", "sweep", "both"], default="panel")
+    parser.add_argument("--bucket-min", type=int, default=0)
+    parser.add_argument("--bucket-max", type=int, default=49)
+    parser.add_argument("--active-days", type=int, default=90)
+    parser.add_argument("--refresh-stale-days", type=int, default=14)
+    parser.add_argument("--limit", "--max-players", dest="limit", type=int, default=100_000)
+    parser.add_argument("--flush-players", type=int, default=500)
+    parser.add_argument("--flush-rows", type=int, default=150_000)
+    parser.add_argument("--max-calls", type=int, default=None)
+    parser.add_argument("--max-minutes", type=float, default=None)
+    parser.add_argument("--interval", type=float, default=1.0)
+    parser.add_argument("--cooldown-seconds", type=float, default=300.0)
+    parser.add_argument("--max-cooldown-probes", type=int, default=24)
+    parser.add_argument("--steamids", type=str, default=None)
+    parser.add_argument("--env-file", type=Path, default=None)
+    parser.add_argument("-v", "--verbose", action="store_true")
+    args = parser.parse_args(argv)
+    logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO, format="%(asctime)s %(levelname)s [%(name)s] %(message)s")
+    ids = [s.strip() for s in args.steamids.split(",") if s.strip()] if args.steamids else None
+    res = run_owned_games_sync(
+        mode=args.mode, bucket_min=args.bucket_min, bucket_max=args.bucket_max,
+        active_days=args.active_days if args.active_days > 0 else None,
+        refresh_stale_days=args.refresh_stale_days, limit=args.limit,
+        flush_players=args.flush_players, flush_rows=args.flush_rows,
+        max_calls=args.max_calls, max_minutes=args.max_minutes, interval=args.interval,
+        cooldown_seconds=args.cooldown_seconds, max_cooldown_probes=args.max_cooldown_probes,
+        candidate_ids=ids, env_file=args.env_file,
     )
-
-    candidate_ids = (
-        [s.strip() for s in args.steamids.split(",") if s.strip()]
-        if args.steamids
-        else None
-    )
-    need_bq = (not args.dry_run) or (candidate_ids is None)
-    active_days = args.active_days if args.active_days > 0 else None
-
-    try:
-        settings = Settings.from_env(env_file=args.env_file, require_bigquery=need_bq)
-        owned_store = (
-            BigQueryOwnedGamesStore(
-                project_id=settings.gcp_project_id,
-                dataset=settings.bq_dataset,
-                staging_dataset=settings.bq_staging_dataset,
-                location=settings.bq_location,
-            )
-            if need_bq and settings.gcp_project_id
-            else None
-        )
-        run_log = (
-            BigQueryRunLog(
-                project_id=settings.gcp_project_id,
-                dataset=settings.bq_dataset,
-                location=settings.bq_location,
-            )
-            if (not args.dry_run) and settings.gcp_project_id
-            else None
-        )
-
-        short_retries = DEFAULT_SHORT_RETRIES if args.cooldown_seconds > 0 else DEFAULT_MAX_RETRIES
-        with SteamHttpClient(
-            settings.steam_api_key,
-            min_interval_seconds=args.interval,
-            max_retries=short_retries,
-            base_backoff_seconds=DEFAULT_BASE_BACKOFF_SECONDS,
-        ) as http_client:
-            players_client = PlayersClient(http_client)
-            result = sync_player_owned_games(
-                players_client=players_client,
-                owned_store=owned_store,
-                run_log=run_log,
-                mode=args.mode,
-                candidate_ids=candidate_ids,
-                bucket_min=args.bucket_min,
-                bucket_max=args.bucket_max,
-                active_days=active_days,
-                refresh_stale_days=args.refresh_stale_days,
-                limit=args.limit,
-                flush_players=args.flush_players,
-                flush_rows=args.flush_rows,
-                max_calls=args.max_calls,
-                max_minutes=args.max_minutes,
-                cooldown_probe_seconds=args.cooldown_seconds,
-                max_cooldown_probes=args.max_cooldown_probes,
-                dry_run=args.dry_run,
-            )
-
-        logger.info(
-            "Done (run_id=%s, mode=%s): calls=%d | processed=%d (public=%d, private=%d) | games_appended=%d | state_updated=%d | interrupted=%s",
-            result.run_id,
-            result.mode,
-            result.api_calls,
-            result.players_processed,
-            result.public_players,
-            result.private_players,
-            result.game_rows_appended,
-            result.sync_state_updated,
-            result.interrupted,
-        )
-        return 130 if result.interrupted else 0
-    except Exception as exc:
-        logger.error("Player owned-games sync failed: %s", redact_secrets(str(exc)))
-        return 1
+    return 130 if res["interrupted"] else 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main(sys.argv[1:]))
+    raise SystemExit(main())

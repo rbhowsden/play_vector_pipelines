@@ -1,1048 +1,504 @@
-"""Resumable keyless Steam player wishlist sync orchestrator with staircase rate-limit ramp.
-
-Designed to run overnight on a VM without requiring a Steam Web API key:
-  - Queries `IWishlistService/GetWishlist/v1` (keyless) and uses the `X-eresult`
-    HTTP header (`1` = public even when empty, `15` = private, `84` = rate-limited).
-  - Writes dated snapshots to `steam_player_wishlists_snapshots` and observation headers
-    to `steam_player_wishlists_sync_log` (`WRITE_APPEND`, 0 bytes scanned), then runs a
-    bucket-pruned `MERGE` into `player_sync_state` updating `wishlist_synced_at`,
-    `owned_games_public`, and (when public) `found_in_api = TRUE` and `is_profile_public = TRUE`.
-  - Staircase ramp controller starts conservatively (default `3.0s -> 2.5s -> ... -> 0.25s`,
-    holding each tier for `--step-minutes`, default 20m, with random jitter) to find the true
-    sustainable keyless rate. On the first HTTP 429 / 403 wall:
-      1. Stops immediately (no inner retry hammering) and flushes buffered rows to BigQuery.
-      2. Fires 1 keyless scope probe (`GetMostPlayedGames/v1`) to distinguish endpoint vs IP limits.
-      3. Waits out the lockout with widening probes (`5m -> 10m -> 20m -> 40m -> 60m`).
-      4. Steps back up to a safe cruise interval (previous clean rung or `+25%` slower) and
-         continues syncing; any subsequent wall in cruise mode backs off further (`* 1.35`).
-"""
+"""Resumable keyless Steam player wishlist sync with staircase rate-limit pacer."""
 
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import logging
 import sys
 import time
 import uuid
-from collections import deque
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from collections.abc import Sequence
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
 
-from .bq_runs import BigQueryRunLog, PipelineRunRecord
-from .bq_wishlist_store import (
-    VALID_PROFILE_FILTERS,
-    BigQueryWishlistStore,
-    WishlistObservation,
+import pyarrow as pa
+from google.cloud import bigquery
+
+from .bq import (
+    bq_env,
+    bucket_filter,
+    check_no_partition_expiration,
+    compute_steamid_bucket,
+    ensure_datasets,
+    ensure_pipeline_runs,
+    ensure_player_sync_state,
+    load_parquet,
+    record_run,
+    safe_record_failed_run,
+    table_to_parquet_buffer,
+    unix_to_utc,
 )
-from .config import Settings
 from .http_client import SteamApiError, SteamHttpClient, redact_secrets
-from .wishlist import WishlistClient
 
 logger = logging.getLogger(__name__)
 
-PIPELINE_NAME = "player_wishlists"
-DEFAULT_MODE = "panel"
-DEFAULT_PROFILE_FILTER = "public_profiles"
-DEFAULT_BUCKET_MIN = 0
-DEFAULT_BUCKET_MAX = 49
-DEFAULT_ACTIVE_DAYS = 90
-DEFAULT_REFRESH_STALE_DAYS = 14
-DEFAULT_PLAYER_LIMIT = 100_000
-DEFAULT_FLUSH_PLAYERS = 500
-DEFAULT_FLUSH_ROWS = 150_000
-DEFAULT_WAVE_SIZE = 10_000
-DEFAULT_STAIRCASE_INTERVALS = (3.0, 2.5, 2.0, 1.75, 1.5, 1.25, 1.0, 0.75, 0.5, 0.35, 0.25)
-DEFAULT_STEP_MINUTES = 20.0
-DEFAULT_JITTER_FRACTION = 0.15
-DEFAULT_MAX_INTERVAL_SECONDS = 30.0
-DEFAULT_CRUISE_BACKOFF_MULTIPLIER = 1.35
-DEFAULT_RAMP_BACKOFF_MULTIPLIER = 1.25
-DEFAULT_COOLDOWN_SCHEDULE_SECONDS = (300.0, 600.0, 1200.0, 2400.0, 3600.0)
-DEFAULT_MAX_COOLDOWN_PROBES = 24
-DEFAULT_PROGRESS_INTERVAL_SECONDS = 300.0
-DEFAULT_NETWORK_RETRIES = 3
-DEFAULT_BASE_BACKOFF_SECONDS = 3.0
+WISHLIST_URL = "https://api.steampowered.com/IWishlistService/GetWishlist/v1/"
+SCOPE_PROBE_URL = "https://api.steampowered.com/ISteamChartsService/GetMostPlayedGames/v1/"
 
+ERESULT_OK = 1
+ERESULT_ACCESS_DENIED = 15
+ERESULT_RATE_LIMIT = 84
 
-@dataclass(frozen=True)
-class WishlistSyncResult:
-    """Summary returned by a player wishlist sync execution."""
+DEFAULT_STAIRCASE = (3.0, 2.5, 2.0, 1.75, 1.5, 1.25, 1.0, 0.75, 0.5, 0.35, 0.25)
+DEFAULT_COOLDOWN = (300.0, 600.0, 1200.0, 2400.0, 3600.0)
 
-    run_id: str
-    mode: str
-    candidates_fetched: int
-    api_calls: int
-    players_processed: int
-    public_players: int
-    public_empty_players: int
-    private_players: int
-    item_rows_appended: int
-    sync_state_updated: int
-    rate_limit_hits: int
-    final_phase: str
-    final_interval_seconds: float
-    last_clean_interval_seconds: float | None
-    interrupted: bool
-    dry_run: bool
+_SNAPSHOTS_SCHEMA = pa.schema([
+    pa.field("dt", pa.date32(), nullable=False),
+    pa.field("snapshot_at", pa.timestamp("us", tz="UTC"), nullable=False),
+    pa.field("steamid", pa.string(), nullable=False),
+    pa.field("steamid_bucket", pa.int64(), nullable=False),
+    pa.field("appid", pa.int64(), nullable=False),
+    pa.field("priority", pa.int64(), nullable=False),
+    pa.field("date_added", pa.timestamp("us", tz="UTC"), nullable=True),
+])
+
+_SYNC_LOG_SCHEMA = pa.schema([
+    pa.field("dt", pa.date32(), nullable=False),
+    pa.field("snapshot_at", pa.timestamp("us", tz="UTC"), nullable=False),
+    pa.field("steamid", pa.string(), nullable=False),
+    pa.field("steamid_bucket", pa.int64(), nullable=False),
+    pa.field("is_public", pa.bool_(), nullable=False),
+    pa.field("eresult", pa.int64(), nullable=False),
+    pa.field("item_count", pa.int64(), nullable=False),
+])
 
 
 class StaircasePacer:
-    """Staircase speed-up controller that backs off cleanly into cruise mode on rate limits."""
+    """Speeds up rung-by-rung while clean; locks into safe cruise interval on first 429/403."""
 
-    def __init__(
-        self,
-        *,
-        intervals: Sequence[float],
-        step_seconds: float,
-        max_interval_seconds: float = DEFAULT_MAX_INTERVAL_SECONDS,
-        ramp_backoff_multiplier: float = DEFAULT_RAMP_BACKOFF_MULTIPLIER,
-        cruise_backoff_multiplier: float = DEFAULT_CRUISE_BACKOFF_MULTIPLIER,
-        enabled: bool = True,
-        start_clock: float = 0.0,
-    ) -> None:
-        cleaned = [round(float(x), 3) for x in intervals if float(x) >= 0]
-        if not cleaned:
-            raise ValueError("staircase intervals must contain at least one non-negative value")
-        self._intervals = cleaned
-        self._step_seconds = max(1.0, float(step_seconds))
-        self._max_interval = max(float(max_interval_seconds), max(cleaned))
-        self._ramp_backoff = max(1.05, float(ramp_backoff_multiplier))
-        self._cruise_backoff = max(1.05, float(cruise_backoff_multiplier))
-        self._enabled = bool(enabled)
-        self._step_index = 0
-        self._current_interval = cleaned[0]
-        self._last_clean_interval: float | None = None
-        self._phase = "ramp" if (self._enabled and len(cleaned) > 1) else "cruise"
-        self._step_started_at = start_clock
-        self._step_calls = 0
-
-    @property
-    def current_interval(self) -> float:
-        return self._current_interval
-
-    @property
-    def last_clean_interval(self) -> float | None:
-        return self._last_clean_interval
-
-    @property
-    def phase(self) -> str:
-        return self._phase
-
-    @property
-    def step_index(self) -> int:
-        return self._step_index
-
-    @property
-    def total_steps(self) -> int:
-        return len(self._intervals)
-
-    @property
-    def step_calls(self) -> int:
-        return self._step_calls
+    def __init__(self, intervals: Sequence[float], step_seconds: float, *, max_interval: float = 30.0, enabled: bool = True, start_clock: float = 0.0) -> None:
+        self._intervals = [round(float(x), 3) for x in intervals if float(x) >= 0]
+        self._step_s = max(1.0, float(step_seconds))
+        self._max = max(float(max_interval), max(self._intervals))
+        self.step_index = 0
+        self.current_interval = self._intervals[0]
+        self.last_clean_interval: float | None = None
+        self.phase = "ramp" if (enabled and len(self._intervals) > 1) else "cruise"
+        self._step_started = start_clock
 
     def record_success(self, now_clock: float) -> tuple[bool, float, float]:
-        """Record a clean response; promote to the next faster rung if the hold window elapsed.
-
-        Returns `(promoted, old_interval, new_interval)`.
-        """
-        self._step_calls += 1
-        if self._phase != "ramp":
-            return (False, self._current_interval, self._current_interval)
-
-        if (now_clock - self._step_started_at) < self._step_seconds:
-            return (False, self._current_interval, self._current_interval)
-
-        old_interval = self._current_interval
-        self._last_clean_interval = old_interval
-        if self._step_index + 1 >= len(self._intervals):
-            self._phase = "cruise"
-            return (False, old_interval, self._current_interval)
-
-        self._step_index += 1
-        self._current_interval = self._intervals[self._step_index]
-        self._step_started_at = now_clock
-        self._step_calls = 0
-        return (True, old_interval, self._current_interval)
+        if self.phase != "ramp" or (now_clock - self._step_started) < self._step_s:
+            return False, self.current_interval, self.current_interval
+        old = self.current_interval
+        self.last_clean_interval = old
+        if self.step_index + 1 >= len(self._intervals):
+            self.phase = "cruise"
+            return False, old, self.current_interval
+        self.step_index += 1
+        self.current_interval = self._intervals[self.step_index]
+        self._step_started = now_clock
+        return True, old, self.current_interval
 
     def on_rate_limit(self, now_clock: float) -> tuple[str, float, float]:
-        """Handle a 429/403 wall: back off and lock into cruise mode (or slow down further).
-
-        Returns `(new_phase, old_interval, new_interval)`.
-        """
-        old_interval = self._current_interval
-        if self._phase == "ramp":
-            bumped = round(max(old_interval * self._ramp_backoff, old_interval + 0.25), 3)
-            if self._last_clean_interval is not None:
-                next_interval = max(self._last_clean_interval, bumped)
-            else:
-                next_interval = bumped
-            self._phase = "cruise"
+        old = self.current_interval
+        if self.phase == "ramp":
+            bumped = round(max(old * 1.25, old + 0.25), 3)
+            nxt = max(self.last_clean_interval, bumped) if self.last_clean_interval is not None else bumped
+            self.phase = "cruise"
         else:
-            next_interval = round(max(old_interval * self._cruise_backoff, old_interval + 0.5), 3)
-
-        self._current_interval = min(self._max_interval, next_interval)
-        self._step_started_at = now_clock
-        self._step_calls = 0
-        return (self._phase, old_interval, self._current_interval)
+            nxt = round(max(old * 1.35, old + 0.5), 3)
+        self.current_interval = min(self._max, nxt)
+        self._step_started = now_clock
+        return self.phase, old, self.current_interval
 
 
-class _RollingCallTracker:
-    """Tracks recent request timestamps over a 60-minute sliding window for 429 diagnostics."""
+def fetch_wishlist(http: SteamHttpClient, steamid: str) -> dict:
+    """Fetch keyless wishlist using X-eresult to separate public-empty (1) from private (15)."""
+    sid = str(steamid).strip()
+    payload, headers = http.get_json_with_headers(WISHLIST_URL, params={"steamid": sid}, include_key=False)
+    resp = payload.get("response") or {}
 
-    def __init__(self) -> None:
-        self._timestamps: deque[float] = deque()
+    eresult = next((int(v) for k, v in headers.items() if k.lower() == "x-eresult" and str(v).isdigit()), None)
+    if eresult == ERESULT_RATE_LIMIT:
+        raise SteamApiError(f"GetWishlist rate limited (X-eresult=84) for {sid}", status_code=429)
+    if eresult == ERESULT_ACCESS_DENIED:
+        return {"steamid": sid, "is_public": False, "eresult": ERESULT_ACCESS_DENIED, "item_count": 0, "items": []}
 
-    def record(self, now_clock: float) -> None:
-        self._timestamps.append(now_clock)
-        self._prune(now_clock)
+    raw_items = resp.get("items")
+    if eresult == ERESULT_OK or (eresult is None and isinstance(raw_items, list) and len(raw_items) > 0):
+        items = [
+            {
+                "steamid": sid,
+                "appid": int(it["appid"]),
+                "priority": int(it.get("priority") or 0),
+                "date_added_unix": int(it["date_added"]) if it.get("date_added") and int(it["date_added"]) > 0 else None,
+            }
+            for it in (raw_items or [])
+        ]
+        return {"steamid": sid, "is_public": True, "eresult": ERESULT_OK, "item_count": len(items), "items": items}
 
-    def _prune(self, now_clock: float) -> None:
-        cutoff = now_clock - 3600.0
-        while self._timestamps and self._timestamps[0] < cutoff:
-            self._timestamps.popleft()
-
-    def counts(self, now_clock: float) -> dict[str, int]:
-        self._prune(now_clock)
-        c1 = c5 = c15 = 0
-        t1 = now_clock - 60.0
-        t5 = now_clock - 300.0
-        t15 = now_clock - 900.0
-        for ts in self._timestamps:
-            if ts >= t15:
-                c15 += 1
-                if ts >= t5:
-                    c5 += 1
-                    if ts >= t1:
-                        c1 += 1
-        return {
-            "1m": c1,
-            "5m": c5,
-            "15m": c15,
-            "60m": len(self._timestamps),
-        }
+    raise SteamApiError(f"Ambiguous GetWishlist response for {sid}: X-eresult={eresult!r}")
 
 
-def _append_telemetry(path: Path | None, event: dict[str, Any]) -> None:
-    if path is None:
-        return
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(event, separators=(",", ":")) + "\n")
-    except Exception as exc:
-        logger.warning("Failed to write telemetry event to %s: %s", path, exc)
+def observations_to_tables(observations: list[tuple[dict, datetime]]) -> tuple[pa.Table, pa.Table]:
+    deduped = list({obs[0]["steamid"]: obs for obs in observations}.values())
+
+    snap_rows: list[tuple[datetime, int, dict]] = []
+    for res, snap_at in deduped:
+        if not res["is_public"] or not res["items"]:
+            continue
+        bkt = compute_steamid_bucket(res["steamid"])
+        for it in {x["appid"]: x for x in res["items"]}.values():
+            snap_rows.append((snap_at, bkt, it))
+
+    snap_tbl = pa.table(
+        {
+            "dt": [s.date() for s, _, _ in snap_rows],
+            "snapshot_at": [s for s, _, _ in snap_rows],
+            "steamid": [it["steamid"] for _, _, it in snap_rows],
+            "steamid_bucket": [b for _, b, _ in snap_rows],
+            "appid": [it["appid"] for _, _, it in snap_rows],
+            "priority": [it["priority"] for _, _, it in snap_rows],
+            "date_added": [unix_to_utc(it["date_added_unix"]) for _, _, it in snap_rows],
+        },
+        schema=_SNAPSHOTS_SCHEMA,
+    )
+    log_tbl = pa.table(
+        {
+            "dt": [snap.date() for _, snap in deduped],
+            "snapshot_at": [snap for _, snap in deduped],
+            "steamid": [res["steamid"] for res, _ in deduped],
+            "steamid_bucket": [compute_steamid_bucket(res["steamid"]) for res, _ in deduped],
+            "is_public": [res["is_public"] for res, _ in deduped],
+            "eresult": [res["eresult"] for res, _ in deduped],
+            "item_count": [res["item_count"] for res, _ in deduped],
+        },
+        schema=_SYNC_LOG_SCHEMA,
+    )
+    return snap_tbl, log_tbl
 
 
-def _cooldown_wait_for_probe(schedule: Sequence[float], probe_number: int) -> float:
-    if not schedule:
-        return 0.0
-    idx = min(max(0, probe_number - 1), len(schedule) - 1)
-    return float(schedule[idx])
+def _profile_clauses(profile_filter: str) -> list[str]:
+    if profile_filter == "confirmed_games_public":
+        return ["is_profile_public = TRUE", "owned_games_public = TRUE"]
+    if profile_filter == "public_profiles":
+        return ["is_profile_public = TRUE", "(owned_games_public IS NULL OR owned_games_public = TRUE)"]
+    if profile_filter == "unchecked_all":
+        return ["(found_in_api IS NULL OR found_in_api = TRUE)", "(is_profile_public IS NULL OR is_profile_public = TRUE)", "(owned_games_public IS NULL OR owned_games_public = TRUE)"]
+    return []
 
 
-def _parse_float_csv(raw: str) -> list[float]:
-    values = [float(part.strip()) for part in raw.split(",") if part.strip()]
-    if not values:
-        raise ValueError("Expected at least one numeric value")
-    return values
+def _ensure_tables(bq: bigquery.Client, ds_id: str, location: str) -> None:
+    ensure_player_sync_state(bq, ds_id, location)
+    bq.query(f"""
+    CREATE TABLE IF NOT EXISTS `{ds_id}.player_wishlists_snapshots` (
+        dt DATE NOT NULL, snapshot_at TIMESTAMP NOT NULL, steamid STRING NOT NULL,
+        steamid_bucket INT64 NOT NULL, appid INT64 NOT NULL, priority INT64 NOT NULL, date_added TIMESTAMP
+    ) PARTITION BY dt CLUSTER BY steamid, appid
+    """, location=location).result()
+    bq.query(f"""
+    CREATE TABLE IF NOT EXISTS `{ds_id}.player_wishlists_sync_log` (
+        dt DATE NOT NULL, snapshot_at TIMESTAMP NOT NULL, steamid STRING NOT NULL,
+        steamid_bucket INT64 NOT NULL, is_public BOOL NOT NULL, eresult INT64 NOT NULL, item_count INT64 NOT NULL
+    ) PARTITION BY dt CLUSTER BY steamid
+    """, location=location).result()
+    check_no_partition_expiration(bq, [f"{ds_id}.player_wishlists_snapshots", f"{ds_id}.player_wishlists_sync_log"])
 
 
-def sync_player_wishlists(
+def run_wishlist_sync(
     *,
-    wishlist_client: WishlistClient,
-    wishlist_store: BigQueryWishlistStore | None,
-    run_log: BigQueryRunLog | None = None,
-    mode: str = DEFAULT_MODE,
-    profile_filter: str = DEFAULT_PROFILE_FILTER,
-    candidate_ids: list[str] | None = None,
-    bucket_min: int = DEFAULT_BUCKET_MIN,
-    bucket_max: int = DEFAULT_BUCKET_MAX,
-    active_days: int | None = DEFAULT_ACTIVE_DAYS,
-    refresh_stale_days: int = DEFAULT_REFRESH_STALE_DAYS,
-    limit: int = DEFAULT_PLAYER_LIMIT,
-    flush_players: int = DEFAULT_FLUSH_PLAYERS,
-    flush_rows: int = DEFAULT_FLUSH_ROWS,
-    wave_size: int | None = None,
+    mode: str = "panel",
+    profile_filter: str = "public_profiles",
+    bucket_min: int = 0,
+    bucket_max: int = 49,
+    active_days: int | None = 90,
+    refresh_stale_days: int = 14,
+    limit: int = 100_000,
+    flush_players: int = 500,
+    flush_rows: int = 150_000,
     max_calls: int | None = None,
     max_minutes: float | None = None,
     staircase_enabled: bool = True,
-    staircase_intervals: Sequence[float] = DEFAULT_STAIRCASE_INTERVALS,
-    step_minutes: float = DEFAULT_STEP_MINUTES,
-    max_interval_seconds: float = DEFAULT_MAX_INTERVAL_SECONDS,
-    ramp_backoff_multiplier: float = DEFAULT_RAMP_BACKOFF_MULTIPLIER,
-    cruise_backoff_multiplier: float = DEFAULT_CRUISE_BACKOFF_MULTIPLIER,
-    cooldown_schedule_seconds: Sequence[float] = DEFAULT_COOLDOWN_SCHEDULE_SECONDS,
-    max_cooldown_probes: int = DEFAULT_MAX_COOLDOWN_PROBES,
-    progress_interval_seconds: float = DEFAULT_PROGRESS_INTERVAL_SECONDS,
+    staircase_intervals: Sequence[float] = DEFAULT_STAIRCASE,
+    step_minutes: float = 20.0,
+    jitter: float = 0.15,
+    max_interval: float = 30.0,
+    cooldown_schedule: Sequence[float] = DEFAULT_COOLDOWN,
+    max_cooldown_probes: int = 24,
     telemetry_jsonl: Path | None = None,
-    dry_run: bool = False,
-    now_fn: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
-    clock_fn: Callable[[], float] = time.monotonic,
-    sleep_fn: Callable[[float], None] = time.sleep,
-) -> WishlistSyncResult:
-    """Fetch keyless `GetWishlist/v1` with staircase ramping & backoff and persist to BigQuery."""
+    candidate_ids: list[str] | None = None,
+    env_file: Path | str | None = None,
+    clock_fn=time.monotonic,
+    sleep_fn=time.sleep,
+) -> dict:
+    project, dataset, staging, location = bq_env(env_file)
+    ds_id = f"{project}.{dataset}"
+    state_tbl = f"{ds_id}.player_sync_state"
+    snaps_tbl = f"{ds_id}.player_wishlists_snapshots"
+    log_tbl = f"{ds_id}.player_wishlists_sync_log"
+    state_stg = f"{project}.{staging}.player_wishlists_state_staging"
+
+    bq = bigquery.Client(project=project, location=location)
+    ensure_datasets(bq, project, dataset, staging, location)
+    ensure_pipeline_runs(bq, ds_id, location)
+    _ensure_tables(bq, ds_id, location)
+
     run_id = uuid.uuid4().hex[:12]
-    started_at = now_fn()
+    started_at = datetime.now(timezone.utc)
     start_clock = clock_fn()
-    last_progress_clock = start_clock
     max_seconds = max_minutes * 60.0 if max_minutes is not None else None
-
-    pacer = StaircasePacer(
-        intervals=staircase_intervals,
-        step_seconds=step_minutes * 60.0,
-        max_interval_seconds=max_interval_seconds,
-        ramp_backoff_multiplier=ramp_backoff_multiplier,
-        cruise_backoff_multiplier=cruise_backoff_multiplier,
-        enabled=staircase_enabled,
-        start_clock=start_clock,
-    )
-    http_client = getattr(wishlist_client, "_http", None)
-    if http_client is not None and hasattr(http_client, "set_interval"):
-        http_client.set_interval(pacer.current_interval)
-
-    if wishlist_store is not None and not dry_run:
-        wishlist_store.ensure_tables()
-    if run_log is not None and not dry_run:
-        run_log.ensure_table()
-
+    pacer = StaircasePacer(staircase_intervals, step_minutes * 60.0, max_interval=max_interval, enabled=staircase_enabled, start_clock=start_clock)
     effective_limit = min(limit, max_calls) if max_calls is not None else limit
-    effective_wave_size = max(flush_players, wave_size or DEFAULT_WAVE_SIZE)
+    wave_size = max(flush_players, 10_000)
 
-    candidates_fetched = 0
-    api_calls = 0
-    players_processed = 0
-    public_players = 0
-    public_empty_players = 0
-    private_players = 0
-    item_rows_appended = 0
-    sync_state_updated = 0
-    rate_limit_hits = 0
-    interrupted = False
-    flush_failed = False
+    calls = processed = public = public_empty = private = items_appended = state_updated = rate_hits = 0
+    interrupted = flush_failed = False
+    buf: list[tuple[dict, datetime]] = []
+    buf_items = 0
 
-    buffer: list[WishlistObservation] = []
-    buffered_item_rows = 0
-    budget_stop_logged = False
-    rolling_calls = _RollingCallTracker()
-
-    _append_telemetry(
-        telemetry_jsonl,
-        {
-            "event": "run_start",
-            "ts": started_at.isoformat(),
-            "run_id": run_id,
-            "mode": mode,
-            "profile_filter": profile_filter,
-            "phase": pacer.phase,
-            "interval_s": pacer.current_interval,
-            "staircase_intervals": list(staircase_intervals),
-            "step_minutes": step_minutes,
-        },
-    )
-
-    def _apply_interval(new_interval: float) -> None:
-        if http_client is not None and hasattr(http_client, "set_interval"):
-            http_client.set_interval(new_interval)
-
-    def _budget_exhausted() -> bool:
-        nonlocal budget_stop_logged
-        if players_processed >= effective_limit:
-            return True
-        if max_calls is not None and api_calls >= max_calls:
-            if not budget_stop_logged:
-                logger.info("Reached --max-calls=%d; stopping cleanly.", max_calls)
-                budget_stop_logged = True
-            return True
-        if max_seconds is not None and (clock_fn() - start_clock) >= max_seconds:
-            if not budget_stop_logged:
-                logger.info("Reached --max-minutes=%.1f; stopping cleanly.", max_minutes)
-                budget_stop_logged = True
-            return True
-        return False
-
-    def _maybe_log_progress() -> None:
-        nonlocal last_progress_clock
-        if progress_interval_seconds <= 0:
+    def _log_event(event: dict) -> None:
+        if telemetry_jsonl is None:
             return
-        now_c = clock_fn()
-        if (now_c - last_progress_clock) < progress_interval_seconds:
-            return
-        last_progress_clock = now_c
-        elapsed_s = max(0.001, now_c - start_clock)
-        pub_pct = (100.0 * public_players / players_processed) if players_processed else 0.0
-        win = rolling_calls.counts(now_c)
-        logger.info(
-            "[PROGRESS] elapsed=%.1fm | phase=%s (step=%d/%d, interval=%.2fs) | calls=%d (%.2f/s, 5m=%d, 60m=%d) | "
-            "processed=%d (public=%d (%.1f%%, empty=%d), private=%d) | items=%d | 429_walls=%d",
-            elapsed_s / 60.0,
-            pacer.phase,
-            pacer.step_index + 1,
-            pacer.total_steps,
-            pacer.current_interval,
-            api_calls,
-            api_calls / elapsed_s,
-            win["5m"],
-            win["60m"],
-            players_processed,
-            public_players,
-            pub_pct,
-            public_empty_players,
-            private_players,
-            item_rows_appended + buffered_item_rows,
-            rate_limit_hits,
-        )
-        _append_telemetry(
-            telemetry_jsonl,
-            {
-                "event": "progress",
-                "ts": now_fn().isoformat(),
-                "run_id": run_id,
-                "elapsed_min": round(elapsed_s / 60.0, 2),
-                "phase": pacer.phase,
-                "step": pacer.step_index + 1,
-                "interval_s": pacer.current_interval,
-                "calls_total": api_calls,
-                "calls_window": win,
-                "players_processed": players_processed,
-                "public_players": public_players,
-                "public_empty_players": public_empty_players,
-                "private_players": private_players,
-                "rate_limit_hits": rate_limit_hits,
-            },
+        telemetry_jsonl.parent.mkdir(parents=True, exist_ok=True)
+        with telemetry_jsonl.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(event, separators=(",", ":")) + "\n")
+
+    def _exhausted() -> bool:
+        return (
+            processed >= effective_limit
+            or (max_calls is not None and calls >= max_calls)
+            or (max_seconds is not None and (clock_fn() - start_clock) >= max_seconds)
         )
 
     def _flush() -> None:
-        nonlocal item_rows_appended, sync_state_updated, buffered_item_rows, flush_failed
-        if not buffer:
-            return
-        if dry_run or wishlist_store is None:
-            logger.info(
-                "[DRY RUN] Would flush %d players (%d wishlist item rows) to BigQuery",
-                len(buffer),
-                buffered_item_rows,
-            )
-            buffer.clear()
-            buffered_item_rows = 0
+        nonlocal items_appended, state_updated, buf_items, flush_failed
+        if not buf:
             return
         try:
-            stats = wishlist_store.flush_wishlist_batch(buffer)
+            buckets = sorted({compute_steamid_bucket(res["steamid"]) for res, _ in buf})
+            snap_tbl, log_arrow = observations_to_tables(buf)
+            if snap_tbl.num_rows > 0:
+                load_parquet(bq, snaps_tbl, snap_tbl, write_disposition="WRITE_APPEND", location=location)
+                items_appended += snap_tbl.num_rows
+
+            log_bytes = table_to_parquet_buffer(log_arrow).getvalue()
+            for target_tbl, disp in ((log_tbl, "WRITE_APPEND"), (state_stg, "WRITE_TRUNCATE")):
+                bq.load_table_from_file(
+                    io.BytesIO(log_bytes), target_tbl,
+                    job_config=bigquery.LoadJobConfig(source_format="PARQUET", write_disposition=disp),
+                    location=location,
+                ).result()
+
+            m_job = bq.query(f"""
+            MERGE `{state_tbl}` T USING `{state_stg}` S
+            ON T.steamid_bucket = S.steamid_bucket AND T.steamid = S.steamid{bucket_filter("T", buckets)}
+            WHEN MATCHED THEN UPDATE SET
+                found_in_api = IF(S.is_public, TRUE, T.found_in_api),
+                is_profile_public = IF(S.is_public, TRUE, T.is_profile_public),
+                owned_games_public = S.is_public, wishlist_synced_at = S.snapshot_at, updated_at = S.snapshot_at
+            WHEN NOT MATCHED THEN INSERT (
+                steamid, steamid_bucket, first_source, sources, review_count, found_in_api,
+                is_profile_public, owned_games_public, wishlist_synced_at, first_seen_at, updated_at
+            ) VALUES (
+                S.steamid, S.steamid_bucket, 'direct', ['direct'], 0,
+                IF(S.is_public, TRUE, NULL), IF(S.is_public, TRUE, NULL),
+                S.is_public, S.snapshot_at, S.snapshot_at, S.snapshot_at
+            )
+            """, location=location)
+            m_job.result()
+            state_updated += int(m_job.num_dml_affected_rows or 0)
+            logger.info("Flushed %d players (+%d wishlist items) across %d bucket(s) | phase=%s interval=%.2fs",
+                        len(buf), snap_tbl.num_rows, len(buckets), pacer.phase, pacer.current_interval)
+            buf.clear()
+            buf_items = 0
         except BaseException:
             flush_failed = True
             raise
-        item_rows_appended += stats.item_rows_appended
-        sync_state_updated += stats.sync_state_updated
-        elapsed_s = max(0.001, clock_fn() - start_clock)
-        pub_pct = (100.0 * public_players / players_processed) if players_processed else 0.0
-        avg_items = (item_rows_appended / public_players) if public_players else 0.0
-        logger.info(
-            "Flushed %d players across %d bucket(s) (items=+%d, state=%d | elapsed=%.1fm | "
-            "phase=%s interval=%.2fs | calls=%d (%.2f/s) | total=%d, public=%d (%.1f%%, empty=%d), private=%d, avg_items=%.1f)",
-            stats.players_flushed,
-            stats.buckets_touched,
-            stats.item_rows_appended,
-            stats.sync_state_updated,
-            elapsed_s / 60.0,
-            pacer.phase,
-            pacer.current_interval,
-            api_calls,
-            api_calls / elapsed_s,
-            players_processed,
-            public_players,
-            pub_pct,
-            public_empty_players,
-            private_players,
-            avg_items,
-        )
-        buffer.clear()
-        buffered_item_rows = 0
-
-    def _record_run(*, status: str, error_message: str | None = None) -> None:
-        if run_log is None or dry_run:
-            return
-        run_log.record_run(
-            PipelineRunRecord(
-                run_id=run_id,
-                pipeline_name=PIPELINE_NAME,
-                sync_mode=f"{mode}:{profile_filter}",
-                started_at=started_at,
-                finished_at=now_fn(),
-                status=status,
-                records_fetched=players_processed,
-                records_inserted=item_rows_appended,
-                records_updated=sync_state_updated,
-                error_message=error_message,
-            )
-        )
-
-    def _run_phase(phase: str) -> None:
-        nonlocal candidates_fetched, api_calls, players_processed, public_players, public_empty_players, private_players, buffered_item_rows, rate_limit_hits
-        wave_num = 0
-        while not _budget_exhausted():
-            wave_num += 1
-            remaining = effective_limit - players_processed
-            wave_limit = min(effective_wave_size, remaining)
-            if wave_limit <= 0:
-                break
-
-            if candidate_ids is not None:
-                steamids = list(dict.fromkeys(str(s).strip() for s in candidate_ids if str(s).strip()))
-                steamids = steamids[:effective_limit]
-            else:
-                assert wishlist_store is not None
-                if phase == "panel":
-                    steamids = wishlist_store.fetch_panel_player_ids(
-                        limit=wave_limit,
-                        bucket_min=bucket_min,
-                        bucket_max=bucket_max,
-                        active_days=active_days,
-                        refresh_stale_days=refresh_stale_days,
-                        profile_filter=profile_filter,
-                    )
-                    logger.info(
-                        "Panel wave %d: loaded %d due player IDs (buckets=%d..%d, filter=%s, active_days=%s, stale=%dd)",
-                        wave_num,
-                        len(steamids),
-                        bucket_min,
-                        bucket_max,
-                        profile_filter,
-                        active_days if active_days else "all",
-                        refresh_stale_days,
-                    )
-                else:
-                    steamids = wishlist_store.fetch_sweep_player_ids(
-                        limit=wave_limit,
-                        exclude_bucket_min=bucket_min,
-                        exclude_bucket_max=bucket_max,
-                        active_days=active_days,
-                        profile_filter=profile_filter,
-                    )
-                    logger.info(
-                        "Sweep wave %d: loaded %d unsynced player IDs (excluding buckets=%d..%d, filter=%s, active_days=%s)",
-                        wave_num,
-                        len(steamids),
-                        bucket_min,
-                        bucket_max,
-                        profile_filter,
-                        active_days if active_days else "all",
-                    )
-
-            if not steamids:
-                break
-            candidates_fetched += len(steamids)
-
-            for sid in steamids:
-                if _budget_exhausted():
-                    break
-
-                lockout_start: float | None = None
-                probes_this_lockout = 0
-                while True:
-                    now_c = clock_fn()
-                    try:
-                        result = wishlist_client.fetch_wishlist(sid)
-                        now_after = clock_fn()
-                        rolling_calls.record(now_after)
-                        if lockout_start is not None:
-                            lockout_min = (now_after - lockout_start) / 60.0
-                            logger.info(
-                                "[STAIRCASE] Recovered HTTP 200 after %.1fm lockout (%d probe(s)) | "
-                                "continuing in phase=%s at interval=%.2fs",
-                                lockout_min,
-                                probes_this_lockout,
-                                pacer.phase,
-                                pacer.current_interval,
-                            )
-                            _append_telemetry(
-                                telemetry_jsonl,
-                                {
-                                    "event": "cooldown_recovered",
-                                    "ts": now_fn().isoformat(),
-                                    "run_id": run_id,
-                                    "lockout_min": round(lockout_min, 2),
-                                    "probes": probes_this_lockout,
-                                    "phase": pacer.phase,
-                                    "interval_s": pacer.current_interval,
-                                },
-                            )
-                        else:
-                            promoted, old_i, new_i = pacer.record_success(now_after)
-                            if promoted:
-                                _apply_interval(new_i)
-                                win = rolling_calls.counts(now_after)
-                                logger.info(
-                                    "[STAIRCASE] Step %d/%d held clean for %.1fm; speeding up %.2fs -> %.2fs (calls_5m=%d, 60m=%d)",
-                                    pacer.step_index,
-                                    pacer.total_steps,
-                                    step_minutes,
-                                    old_i,
-                                    new_i,
-                                    win["5m"],
-                                    win["60m"],
-                                )
-                                _append_telemetry(
-                                    telemetry_jsonl,
-                                    {
-                                        "event": "step_promoted",
-                                        "ts": now_fn().isoformat(),
-                                        "run_id": run_id,
-                                        "step": pacer.step_index + 1,
-                                        "old_interval_s": old_i,
-                                        "new_interval_s": new_i,
-                                        "calls_window": win,
-                                        "calls_total": api_calls + 1,
-                                    },
-                                )
-                        break
-                    except SteamApiError as exc:
-                        is_throttle = exc.status_code in {429, 403}
-                        if not is_throttle or not cooldown_schedule_seconds or max_cooldown_probes <= 0:
-                            raise
-                        if lockout_start is None:
-                            rate_limit_hits += 1
-                            lockout_start = clock_fn()
-                            elapsed_m = (lockout_start - start_clock) / 60.0
-                            win = rolling_calls.counts(lockout_start)
-                            prev_phase = pacer.phase
-                            prev_step = pacer.step_index + 1
-                            new_phase, old_i, new_i = pacer.on_rate_limit(lockout_start)
-                            _apply_interval(new_i)
-                            logger.warning(
-                                "[STAIRCASE] HTTP %s wall hit at calls=%d (elapsed=%.1fm, prev_phase=%s step=%d/%d interval=%.2fs, "
-                                "window 1m=%d 5m=%d 15m=%d 60m=%d); backing off to phase=%s interval=%.2fs (last_clean=%s) "
-                                "and flushing %d buffered players.",
-                                exc.status_code,
-                                api_calls,
-                                elapsed_m,
-                                prev_phase,
-                                prev_step,
-                                pacer.total_steps,
-                                old_i,
-                                win["1m"],
-                                win["5m"],
-                                win["15m"],
-                                win["60m"],
-                                new_phase,
-                                new_i,
-                                f"{pacer.last_clean_interval:.2f}s" if pacer.last_clean_interval is not None else "none",
-                                len(buffer),
-                            )
-                            _flush()
-                            scope_status = wishlist_client.probe_scope_keyless()
-                            if scope_status == 200:
-                                logger.info(
-                                    "[STAIRCASE] Scope probe: GetMostPlayedGames returned HTTP 200 while GetWishlist is %s "
-                                    "(endpoint-specific limit).",
-                                    exc.status_code,
-                                )
-                            else:
-                                logger.warning(
-                                    "[STAIRCASE] Scope probe: GetMostPlayedGames returned HTTP %s while GetWishlist is %s "
-                                    "(IP-wide limit).",
-                                    scope_status,
-                                    exc.status_code,
-                                )
-                            _append_telemetry(
-                                telemetry_jsonl,
-                                {
-                                    "event": "rate_limit_wall",
-                                    "ts": now_fn().isoformat(),
-                                    "run_id": run_id,
-                                    "status_code": exc.status_code,
-                                    "elapsed_min": round(elapsed_m, 2),
-                                    "calls_total": api_calls,
-                                    "calls_window": win,
-                                    "prev_phase": prev_phase,
-                                    "prev_step": prev_step,
-                                    "old_interval_s": old_i,
-                                    "new_phase": new_phase,
-                                    "new_interval_s": new_i,
-                                    "last_clean_interval_s": pacer.last_clean_interval,
-                                    "scope_probe_http": scope_status,
-                                },
-                            )
-
-                        probes_this_lockout += 1
-                        if probes_this_lockout > max_cooldown_probes or _budget_exhausted():
-                            logger.error(
-                                "[STAIRCASE] Still HTTP %s after %.1fm (%d probes); giving up cleanly.",
-                                exc.status_code,
-                                (clock_fn() - lockout_start) / 60.0,
-                                probes_this_lockout - 1,
-                            )
-                            raise
-                        wait_s = _cooldown_wait_for_probe(cooldown_schedule_seconds, probes_this_lockout)
-                        logger.warning(
-                            "[STAIRCASE] Cooldown probe %d/%d: sleeping %.0fs before retrying steamid=%s",
-                            probes_this_lockout,
-                            max_cooldown_probes,
-                            wait_s,
-                            sid,
-                        )
-                        sleep_fn(wait_s)
-
-                api_calls += 1
-                players_processed += 1
-                if result.is_public:
-                    public_players += 1
-                    if result.item_count == 0:
-                        public_empty_players += 1
-                else:
-                    private_players += 1
-
-                buffer.append(WishlistObservation(result=result, snapshot_at=now_fn()))
-                buffered_item_rows += len(result.items)
-                _maybe_log_progress()
-
-                if len(buffer) >= flush_players or buffered_item_rows >= flush_rows:
-                    _flush()
-
-            if buffer:
-                _flush()
-
-            if candidate_ids is not None or dry_run or len(steamids) < wave_limit:
-                break
 
     phases = ["panel"] if candidate_ids is not None else (["panel", "sweep"] if mode == "both" else [mode])
     try:
-        for phase in phases:
-            if _budget_exhausted():
-                break
-            _run_phase(phase)
+        with SteamHttpClient(
+            None, min_interval_seconds=pacer.current_interval, adaptive_pacing=False,
+            max_interval_seconds=max_interval, jitter_fraction=jitter, retry_on_429=False,
+            max_retries=3, base_backoff_seconds=3.0, sleep_fn=sleep_fn, clock_fn=clock_fn,
+        ) as http:
+            for phase in phases:
+                while not _exhausted():
+                    w_limit = min(wave_size, effective_limit - processed)
+                    if w_limit <= 0:
+                        break
+                    if candidate_ids is not None:
+                        steamids = list(dict.fromkeys(str(s).strip() for s in candidate_ids if str(s).strip()))[:effective_limit]
+                    elif phase == "panel":
+                        params = [
+                            bigquery.ScalarQueryParameter("bucket_min", "INT64", bucket_min),
+                            bigquery.ScalarQueryParameter("bucket_max", "INT64", bucket_max),
+                            bigquery.ScalarQueryParameter("stale_days", "INT64", refresh_stale_days),
+                            bigquery.ScalarQueryParameter("limit", "INT64", w_limit),
+                        ]
+                        if active_days and active_days > 0:
+                            enroll = "(wishlist_synced_at IS NULL AND last_review_at >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL @active_days DAY))"
+                            params.append(bigquery.ScalarQueryParameter("active_days", "INT64", active_days))
+                        else:
+                            enroll = "wishlist_synced_at IS NULL"
+                        clauses = [
+                            "steamid_bucket BETWEEN @bucket_min AND @bucket_max",
+                            *_profile_clauses(profile_filter),
+                            f"({enroll} OR (owned_games_public = TRUE AND wishlist_synced_at < TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL @stale_days DAY)))",
+                        ]
+                        rows = bq.query(
+                            f"SELECT steamid FROM `{state_tbl}` WHERE {' AND '.join(clauses)} ORDER BY steamid_bucket ASC, wishlist_synced_at ASC NULLS FIRST, last_review_at DESC NULLS LAST, steamid ASC LIMIT @limit",
+                            job_config=bigquery.QueryJobConfig(query_parameters=params), location=location,
+                        ).result()
+                        steamids = [str(r["steamid"]) for r in rows]
+                    else:
+                        clauses = [*_profile_clauses(profile_filter), "wishlist_synced_at IS NULL", "NOT (steamid_bucket BETWEEN @ex_min AND @ex_max)"]
+                        params = [
+                            bigquery.ScalarQueryParameter("ex_min", "INT64", bucket_min),
+                            bigquery.ScalarQueryParameter("ex_max", "INT64", bucket_max),
+                            bigquery.ScalarQueryParameter("limit", "INT64", w_limit),
+                        ]
+                        if active_days and active_days > 0:
+                            clauses.append("last_review_at >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL @active_days DAY)")
+                            params.append(bigquery.ScalarQueryParameter("active_days", "INT64", active_days))
+                        rows = bq.query(
+                            f"SELECT steamid FROM `{state_tbl}` WHERE {' AND '.join(clauses)} ORDER BY steamid_bucket ASC, last_review_at DESC NULLS LAST, steamid ASC LIMIT @limit",
+                            job_config=bigquery.QueryJobConfig(query_parameters=params), location=location,
+                        ).result()
+                        steamids = [str(r["steamid"]) for r in rows]
+
+                    if not steamids:
+                        break
+
+                    for sid in steamids:
+                        if _exhausted():
+                            break
+                        lockout_start = None
+                        probes = 0
+                        while True:
+                            try:
+                                res = fetch_wishlist(http, sid)
+                                now_c = clock_fn()
+                                if lockout_start is not None:
+                                    logger.info("[STAIRCASE] Recovered after %.1fm (%d probes); cruise=%.2fs", (now_c - lockout_start) / 60.0, probes, pacer.current_interval)
+                                    _log_event({"event": "cooldown_recovered", "probes": probes, "interval_s": pacer.current_interval})
+                                else:
+                                    promoted, old_i, new_i = pacer.record_success(now_c)
+                                    if promoted:
+                                        http.set_interval(new_i)
+                                        logger.info("[STAIRCASE] Speeding up %.2fs -> %.2fs", old_i, new_i)
+                                        _log_event({"event": "step_promoted", "old_interval_s": old_i, "new_interval_s": new_i})
+                                break
+                            except SteamApiError as exc:
+                                if exc.status_code not in {429, 403} or not cooldown_schedule or max_cooldown_probes <= 0:
+                                    raise
+                                if lockout_start is None:
+                                    rate_hits += 1
+                                    lockout_start = clock_fn()
+                                    new_phase, old_i, new_i = pacer.on_rate_limit(lockout_start)
+                                    http.set_interval(new_i)
+                                    logger.warning("[STAIRCASE] HTTP %s wall; backing off %.2fs -> %.2fs (%s) and flushing %d players",
+                                                   exc.status_code, old_i, new_i, new_phase, len(buf))
+                                    _flush()
+                                    try:
+                                        http.get_json_with_headers(SCOPE_PROBE_URL, include_key=False)
+                                        probe_status = 200
+                                    except SteamApiError as p_exc:
+                                        probe_status = p_exc.status_code or 0
+                                    _log_event({"event": "rate_limit_wall", "status_code": exc.status_code, "old_interval_s": old_i, "new_interval_s": new_i, "scope_probe_http": probe_status})
+                                probes += 1
+                                if probes > max_cooldown_probes or _exhausted():
+                                    raise
+                                wait_s = float(cooldown_schedule[min(probes - 1, len(cooldown_schedule) - 1)])
+                                sleep_fn(wait_s)
+
+                        calls += 1
+                        processed += 1
+                        if res["is_public"]:
+                            public += 1
+                            public_empty += int(res["item_count"] == 0)
+                        else:
+                            private += 1
+                        buf.append((res, datetime.now(timezone.utc)))
+                        buf_items += len(res["items"])
+                        if len(buf) >= flush_players or buf_items >= flush_rows:
+                            _flush()
+
+                    _flush()
+                    if candidate_ids is not None or len(steamids) < w_limit:
+                        break
     except KeyboardInterrupt:
         interrupted = True
-        logger.warning(
-            "Interrupted (Ctrl+C). Flushing %d buffered players (%d wishlist item rows) before exiting...",
-            len(buffer),
-            buffered_item_rows,
-        )
+        logger.warning("Interrupted (Ctrl+C); flushing %d buffered players...", len(buf))
     except Exception as exc:
-        if buffer and not flush_failed:
+        if buf and not flush_failed:
             try:
                 _flush()
-            except Exception as flush_exc:
-                logger.error("Failed to flush buffered wishlists after error: %s", redact_secrets(str(flush_exc)))
-        try:
-            _record_run(status="FAILED", error_message=redact_secrets(str(exc))[:1000])
-        except Exception as rec_exc:
-            logger.error("Failed to record failed pipeline run: %s", redact_secrets(str(rec_exc)))
+            except Exception as f_exc:
+                logger.error("Failed to flush wishlists after error: %s", redact_secrets(str(f_exc)))
+        safe_record_failed_run(
+            bq, ds_id, run_id=run_id, pipeline_name="player_wishlists", sync_mode=f"{mode}:{profile_filter}",
+            started_at=started_at, fetched=processed, inserted=items_appended, updated=state_updated,
+            error_message=str(exc), location=location,
+        )
         raise
     finally:
-        if buffer and not flush_failed:
+        if buf and not flush_failed:
             _flush()
 
-    _record_run(status="INTERRUPTED" if interrupted else "SUCCESS")
-
-    summary_event = {
-        "event": "run_summary",
-        "ts": now_fn().isoformat(),
-        "run_id": run_id,
-        "status": "interrupted" if interrupted else "success",
-        "api_calls": api_calls,
-        "players_processed": players_processed,
-        "public_players": public_players,
-        "public_empty_players": public_empty_players,
-        "private_players": private_players,
-        "item_rows_appended": item_rows_appended,
-        "rate_limit_hits": rate_limit_hits,
-        "final_phase": pacer.phase,
-        "final_interval_s": pacer.current_interval,
-        "last_clean_interval_s": pacer.last_clean_interval,
+    record_run(
+        bq, ds_id, run_id=run_id, pipeline_name="player_wishlists", sync_mode=f"{mode}:{profile_filter}",
+        started_at=started_at, status="INTERRUPTED" if interrupted else "SUCCESS",
+        fetched=processed, inserted=items_appended, updated=state_updated, location=location,
+    )
+    logger.info("player_wishlists %s: calls=%d processed=%d (pub=%d empty=%d priv=%d) items=%d phase=%s interval=%.2fs",
+                "INTERRUPTED" if interrupted else "SUCCESS", calls, processed, public, public_empty, private, items_appended, pacer.phase, pacer.current_interval)
+    return {
+        "calls": calls, "processed": processed, "items": items_appended, "rate_limit_hits": rate_hits,
+        "final_phase": pacer.phase, "final_interval": pacer.current_interval, "interrupted": interrupted,
     }
-    _append_telemetry(telemetry_jsonl, summary_event)
-
-    return WishlistSyncResult(
-        run_id=run_id,
-        mode=mode,
-        candidates_fetched=candidates_fetched,
-        api_calls=api_calls,
-        players_processed=players_processed,
-        public_players=public_players,
-        public_empty_players=public_empty_players,
-        private_players=private_players,
-        item_rows_appended=item_rows_appended,
-        sync_state_updated=sync_state_updated,
-        rate_limit_hits=rate_limit_hits,
-        final_phase=pacer.phase,
-        final_interval_seconds=pacer.current_interval,
-        last_clean_interval_seconds=pacer.last_clean_interval,
-        interrupted=interrupted,
-        dry_run=dry_run,
-    )
-
-
-def build_arg_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        description="Sync Steam player wishlists (keyless) into BigQuery with staircase rate-limit probing."
-    )
-    parser.add_argument(
-        "--mode",
-        choices=["panel", "sweep", "both"],
-        default=DEFAULT_MODE,
-        help=f"Sync mode: 'panel', 'sweep', or 'both' (default: {DEFAULT_MODE}).",
-    )
-    parser.add_argument(
-        "--profile-filter",
-        choices=sorted(VALID_PROFILE_FILTERS),
-        default=DEFAULT_PROFILE_FILTER,
-        help=f"Candidate visibility filter (default: {DEFAULT_PROFILE_FILTER}).",
-    )
-    parser.add_argument(
-        "--bucket-min",
-        type=int,
-        default=DEFAULT_BUCKET_MIN,
-        help=f"Panel start steamid_bucket inclusive (default: {DEFAULT_BUCKET_MIN}).",
-    )
-    parser.add_argument(
-        "--bucket-max",
-        type=int,
-        default=DEFAULT_BUCKET_MAX,
-        help=f"Panel end steamid_bucket inclusive (default: {DEFAULT_BUCKET_MAX}).",
-    )
-    parser.add_argument(
-        "--active-days",
-        type=int,
-        default=DEFAULT_ACTIVE_DAYS,
-        help=f"Only include players with last_review_at within N days; 0 = all (default: {DEFAULT_ACTIVE_DAYS}).",
-    )
-    parser.add_argument(
-        "--refresh-stale-days",
-        type=int,
-        default=DEFAULT_REFRESH_STALE_DAYS,
-        help=f"Panel revisit cadence in days for public players (default: {DEFAULT_REFRESH_STALE_DAYS}).",
-    )
-    parser.add_argument(
-        "--limit",
-        "--max-players",
-        dest="limit",
-        type=int,
-        default=DEFAULT_PLAYER_LIMIT,
-        help=f"Maximum players to sync in this run (default: {DEFAULT_PLAYER_LIMIT}).",
-    )
-    parser.add_argument(
-        "--flush-players",
-        type=int,
-        default=DEFAULT_FLUSH_PLAYERS,
-        help=f"Flush to BigQuery after this many players buffered (default: {DEFAULT_FLUSH_PLAYERS}).",
-    )
-    parser.add_argument(
-        "--flush-rows",
-        type=int,
-        default=DEFAULT_FLUSH_ROWS,
-        help=f"Flush early if this many wishlist item rows are buffered (default: {DEFAULT_FLUSH_ROWS}).",
-    )
-    parser.add_argument(
-        "--max-calls",
-        type=int,
-        default=None,
-        help="Maximum GetWishlist API calls.",
-    )
-    parser.add_argument(
-        "--max-minutes",
-        type=float,
-        default=None,
-        help="Maximum wall-clock runtime in minutes before flushing and exiting.",
-    )
-    parser.add_argument(
-        "--no-staircase",
-        action="store_true",
-        help="Disable staircase speed-up ramp and run at fixed --interval (still backs off on 429).",
-    )
-    parser.add_argument(
-        "--interval",
-        type=float,
-        default=None,
-        help="Fixed starting interval in seconds (used with --no-staircase, or overrides staircase start).",
-    )
-    parser.add_argument(
-        "--staircase-intervals",
-        type=str,
-        default=",".join(str(x) for x in DEFAULT_STAIRCASE_INTERVALS),
-        help=(
-            "Comma-separated descending pacing intervals in seconds for staircase ramp "
-            f"(default: {','.join(str(x) for x in DEFAULT_STAIRCASE_INTERVALS)})."
-        ),
-    )
-    parser.add_argument(
-        "--step-minutes",
-        type=float,
-        default=DEFAULT_STEP_MINUTES,
-        help=f"Minutes to hold each staircase rung cleanly before speeding up (default: {DEFAULT_STEP_MINUTES}).",
-    )
-    parser.add_argument(
-        "--jitter",
-        type=float,
-        default=DEFAULT_JITTER_FRACTION,
-        help=f"Random +/- jitter fraction on pacing interval (default: {DEFAULT_JITTER_FRACTION}).",
-    )
-    parser.add_argument(
-        "--max-interval",
-        type=float,
-        default=DEFAULT_MAX_INTERVAL_SECONDS,
-        help=f"Maximum backoff pacing interval in seconds (default: {DEFAULT_MAX_INTERVAL_SECONDS}).",
-    )
-    parser.add_argument(
-        "--cooldown-schedule",
-        type=str,
-        default=",".join(str(int(x)) for x in DEFAULT_COOLDOWN_SCHEDULE_SECONDS),
-        help=(
-            "Comma-separated widening cooldown probe sleep durations in seconds after 429/403 "
-            f"(default: {','.join(str(int(x)) for x in DEFAULT_COOLDOWN_SCHEDULE_SECONDS)})."
-        ),
-    )
-    parser.add_argument(
-        "--max-cooldown-probes",
-        type=int,
-        default=DEFAULT_MAX_COOLDOWN_PROBES,
-        help=f"Maximum consecutive cooldown probes per lockout before exiting (default: {DEFAULT_MAX_COOLDOWN_PROBES}).",
-    )
-    parser.add_argument(
-        "--telemetry-jsonl",
-        type=Path,
-        default=None,
-        help="Optional local JSONL file path for logging staircase steps, 429 walls, cooldowns, and progress.",
-    )
-    parser.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Fetch from Steam API without writing to BigQuery.",
-    )
-    parser.add_argument(
-        "--steamids",
-        type=str,
-        default=None,
-        help="Optional comma-separated Steam IDs to fetch directly (useful for smoke tests).",
-    )
-    parser.add_argument(
-        "--env-file",
-        type=Path,
-        default=None,
-        help="Optional path to .env file.",
-    )
-    parser.add_argument(
-        "--log-level",
-        default="INFO",
-        choices=["DEBUG", "INFO", "WARNING", "ERROR"],
-        help="Logging verbosity (default: INFO).",
-    )
-    return parser
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_arg_parser().parse_args(argv)
-    logging.basicConfig(
-        level=getattr(logging, args.log_level),
-        format="%(asctime)s %(levelname)s %(name)s - %(message)s",
+    parser = argparse.ArgumentParser(description="Keyless Steam player wishlist sync with staircase rate-limit pacer.")
+    parser.add_argument("--mode", choices=["panel", "sweep", "both"], default="panel")
+    parser.add_argument("--profile-filter", choices=["public_profiles", "confirmed_games_public", "unchecked_all", "all"], default="public_profiles")
+    parser.add_argument("--bucket-min", type=int, default=0)
+    parser.add_argument("--bucket-max", type=int, default=49)
+    parser.add_argument("--active-days", type=int, default=90)
+    parser.add_argument("--refresh-stale-days", type=int, default=14)
+    parser.add_argument("--limit", "--max-players", dest="limit", type=int, default=100_000)
+    parser.add_argument("--flush-players", type=int, default=500)
+    parser.add_argument("--flush-rows", type=int, default=150_000)
+    parser.add_argument("--max-calls", type=int, default=None)
+    parser.add_argument("--max-minutes", type=float, default=None)
+    parser.add_argument("--no-staircase", action="store_true")
+    parser.add_argument("--interval", type=float, default=None)
+    parser.add_argument("--staircase-intervals", type=str, default=",".join(str(x) for x in DEFAULT_STAIRCASE))
+    parser.add_argument("--step-minutes", type=float, default=20.0)
+    parser.add_argument("--jitter", type=float, default=0.15)
+    parser.add_argument("--max-interval", type=float, default=30.0)
+    parser.add_argument("--cooldown-schedule", type=str, default=",".join(str(int(x)) for x in DEFAULT_COOLDOWN))
+    parser.add_argument("--max-cooldown-probes", type=int, default=24)
+    parser.add_argument("--telemetry-jsonl", type=Path, default=None)
+    parser.add_argument("--steamids", type=str, default=None)
+    parser.add_argument("--env-file", type=Path, default=None)
+    parser.add_argument("-v", "--verbose", action="store_true")
+    args = parser.parse_args(argv)
+    logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO, format="%(asctime)s %(levelname)s [%(name)s] %(message)s")
+
+    if args.no_staircase:
+        intervals = [args.interval if args.interval is not None else DEFAULT_STAIRCASE[0]]
+    else:
+        intervals = [float(x.strip()) for x in args.staircase_intervals.split(",") if x.strip()]
+        if args.interval is not None:
+            intervals = [args.interval] + [x for x in intervals if x < args.interval]
+    cooldown = [float(x.strip()) for x in args.cooldown_schedule.split(",") if x.strip()]
+    ids = [s.strip() for s in args.steamids.split(",") if s.strip()] if args.steamids else None
+
+    res = run_wishlist_sync(
+        mode=args.mode, profile_filter=args.profile_filter, bucket_min=args.bucket_min, bucket_max=args.bucket_max,
+        active_days=args.active_days if args.active_days > 0 else None, refresh_stale_days=args.refresh_stale_days,
+        limit=args.limit, flush_players=args.flush_players, flush_rows=args.flush_rows,
+        max_calls=args.max_calls, max_minutes=args.max_minutes, staircase_enabled=not args.no_staircase,
+        staircase_intervals=intervals, step_minutes=args.step_minutes, jitter=args.jitter,
+        max_interval=args.max_interval, cooldown_schedule=cooldown, max_cooldown_probes=args.max_cooldown_probes,
+        telemetry_jsonl=args.telemetry_jsonl, candidate_ids=ids, env_file=args.env_file,
     )
-
-    candidate_ids = (
-        [s.strip() for s in args.steamids.split(",") if s.strip()]
-        if args.steamids
-        else None
-    )
-    need_bq = (not args.dry_run) or (candidate_ids is None)
-    active_days = args.active_days if args.active_days > 0 else None
-
-    try:
-        if args.no_staircase:
-            intervals = [args.interval if args.interval is not None else DEFAULT_STAIRCASE_INTERVALS[0]]
-            staircase_enabled = False
-        else:
-            intervals = _parse_float_csv(args.staircase_intervals)
-            if args.interval is not None:
-                intervals = [args.interval] + [x for x in intervals if x < args.interval]
-            staircase_enabled = True
-
-        cooldown_schedule = _parse_float_csv(args.cooldown_schedule)
-
-        settings = Settings.from_env(
-            env_file=args.env_file,
-            require_bigquery=need_bq,
-            require_steam_api_key=False,
-        )
-        wishlist_store = (
-            BigQueryWishlistStore(
-                project_id=settings.gcp_project_id,
-                dataset=settings.bq_dataset,
-                staging_dataset=settings.bq_staging_dataset,
-                location=settings.bq_location,
-            )
-            if need_bq and settings.gcp_project_id
-            else None
-        )
-        run_log = (
-            BigQueryRunLog(
-                project_id=settings.gcp_project_id,
-                dataset=settings.bq_dataset,
-                location=settings.bq_location,
-            )
-            if (not args.dry_run) and settings.gcp_project_id
-            else None
-        )
-
-        with SteamHttpClient(
-            api_key=None,
-            min_interval_seconds=intervals[0],
-            adaptive_pacing=False,
-            max_interval_seconds=args.max_interval,
-            jitter_fraction=args.jitter,
-            retry_on_429=False,
-            max_retries=DEFAULT_NETWORK_RETRIES,
-            base_backoff_seconds=DEFAULT_BASE_BACKOFF_SECONDS,
-        ) as http_client:
-            wishlist_client = WishlistClient(http_client)
-            result = sync_player_wishlists(
-                wishlist_client=wishlist_client,
-                wishlist_store=wishlist_store,
-                run_log=run_log,
-                mode=args.mode,
-                profile_filter=args.profile_filter,
-                candidate_ids=candidate_ids,
-                bucket_min=args.bucket_min,
-                bucket_max=args.bucket_max,
-                active_days=active_days,
-                refresh_stale_days=args.refresh_stale_days,
-                limit=args.limit,
-                flush_players=args.flush_players,
-                flush_rows=args.flush_rows,
-                max_calls=args.max_calls,
-                max_minutes=args.max_minutes,
-                staircase_enabled=staircase_enabled,
-                staircase_intervals=intervals,
-                step_minutes=args.step_minutes,
-                max_interval_seconds=args.max_interval,
-                cooldown_schedule_seconds=cooldown_schedule,
-                max_cooldown_probes=args.max_cooldown_probes,
-                telemetry_jsonl=args.telemetry_jsonl,
-                dry_run=args.dry_run,
-            )
-
-        logger.info(
-            "Done (run_id=%s, mode=%s): calls=%d | processed=%d (public=%d, public_empty=%d, private=%d) | "
-            "items_appended=%d | state_updated=%d | 429_walls=%d | final=%s@%.2fs (last_clean=%s) | interrupted=%s",
-            result.run_id,
-            result.mode,
-            result.api_calls,
-            result.players_processed,
-            result.public_players,
-            result.public_empty_players,
-            result.private_players,
-            result.item_rows_appended,
-            result.sync_state_updated,
-            result.rate_limit_hits,
-            result.final_phase,
-            result.final_interval_seconds,
-            f"{result.last_clean_interval_seconds:.2f}s" if result.last_clean_interval_seconds is not None else "none",
-            result.interrupted,
-        )
-        return 130 if result.interrupted else 0
-    except Exception as exc:
-        logger.error("Player wishlist sync failed: %s", redact_secrets(str(exc)))
-        return 1
+    return 130 if res["interrupted"] else 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main(sys.argv[1:]))
+    raise SystemExit(main())
