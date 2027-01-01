@@ -103,8 +103,8 @@ class TestFriendsStoreExtensions(unittest.TestCase):
         self.assertEqual(
             [call.args[1] for call in mock_bq.load_table_from_file.call_args_list],
             [
-                "proj.steam_staging.steam_player_friends_staging",
-                "proj.steam_staging.steam_player_friends_state_staging",
+                "proj.steam_staging.player_friends_staging",
+                "proj.steam_staging.player_friends_state_staging",
             ],
         )
         self.assertEqual(mock_bq.query.call_count, 2)

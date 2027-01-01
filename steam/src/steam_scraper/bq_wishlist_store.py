@@ -1,16 +1,16 @@
 """BigQuery storage layer for Steam player wishlist snapshots and observation logs.
 
-Tables managed inside `{project}.{dataset}`:
-  - `steam_player_wishlists_snapshots`     — Append-only dated wishlist snapshots, 1 row per
-                                             `(steamid, appid, snapshot_at)` (DAY-partitioned by `dt`,
-                                             clustered by `steamid, appid`). Pure `WRITE_APPEND`
-                                             (0 query bytes scanned on ingest).
-  - `steam_player_wishlists_sync_log`      — Append-only observation header, 1 row per player check
-                                             (DAY-partitioned by `dt`, clustered by `steamid`),
-                                             explicitly recording `is_public`, `eresult`, and
-                                             `item_count` even for 0-item public or private wishlists.
-  - `steam_player_wishlists_state_staging` — Ephemeral `WRITE_TRUNCATE` staging table used for a
-                                             bucket-pruned `MERGE` into `player_sync_state`.
+Tables managed inside `{project}.{dataset}` (and `{project}.{staging_dataset}`):
+  - `player_wishlists_snapshots`     — Append-only dated wishlist snapshots, 1 row per
+                                       `(steamid, appid, snapshot_at)` (DAY-partitioned by `dt`,
+                                       clustered by `steamid, appid`). Pure `WRITE_APPEND`
+                                       (0 query bytes scanned on ingest).
+  - `player_wishlists_sync_log`      — Append-only observation header, 1 row per player check
+                                       (DAY-partitioned by `dt`, clustered by `steamid`),
+                                       explicitly recording `is_public`, `eresult`, and
+                                       `item_count` even for 0-item public or private wishlists.
+  - `player_wishlists_state_staging` — Ephemeral `WRITE_TRUNCATE` staging table used for a
+                                       bucket-pruned `MERGE` into `player_sync_state`.
 
 `player_sync_state` update semantics:
   - Adds `wishlist_synced_at` (TIMESTAMP, NULLABLE) if missing via idempotent `ALTER TABLE`.
@@ -44,9 +44,9 @@ from .wishlist import WishlistItemRecord, WishlistResult
 
 logger = logging.getLogger(__name__)
 
-WISHLIST_SNAPSHOTS_TABLE_NAME = "steam_player_wishlists_snapshots"
-WISHLIST_SYNC_LOG_TABLE_NAME = "steam_player_wishlists_sync_log"
-WISHLIST_STATE_STAGING_TABLE_NAME = "steam_player_wishlists_state_staging"
+WISHLIST_SNAPSHOTS_TABLE_NAME = "player_wishlists_snapshots"
+WISHLIST_SYNC_LOG_TABLE_NAME = "player_wishlists_sync_log"
+WISHLIST_STATE_STAGING_TABLE_NAME = "player_wishlists_state_staging"
 
 VALID_PROFILE_FILTERS = frozenset(
     {"public_profiles", "confirmed_games_public", "unchecked_all", "all"}

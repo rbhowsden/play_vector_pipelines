@@ -1,13 +1,13 @@
 """BigQuery storage layer for Steam reviews, disposable query-time metrics, and per-app sync state.
 
-Tables managed inside `{project}.{dataset}`:
-  - `steam_reviews`        — Core review table (YEAR-partitioned by `timestamp_created`,
-                             clustered by `appid, author_steamid, recommendationid`).
-                             Updated on daily incremental MERGEs when authors edit reviews.
-  - `steam_review_metrics` — Disposable query-time signals (YEAR-partitioned by `timestamp_created`,
-                             clustered by `appid, recommendationid`). Captured once on first
-                             insert, never updated, safe to DROP anytime if storage gets tight.
-  - `review_sync_state`    — Per-appid two-track watermark & backfill cursor state (clustered by `appid`).
+Tables managed inside `{project}.{dataset}` (and `{project}.{staging_dataset}`):
+  - `reviews`           — Core review table (YEAR-partitioned by `timestamp_created`,
+                          clustered by `appid, author_steamid, recommendationid`).
+  - `reviews_edits`     — Append-only review edit snapshots (YEAR-partitioned by `timestamp_updated`).
+  - `review_metrics`    — Disposable query-time signals (YEAR-partitioned by `timestamp_created`,
+                          clustered by `appid, recommendationid`). Captured once on first
+                          insert, never updated, safe to DROP anytime if storage gets tight.
+  - `review_sync_state` — Per-appid two-track watermark & backfill cursor state (clustered by `appid`).
 """
 
 from __future__ import annotations
@@ -27,11 +27,11 @@ from .reviews import ReviewRecord
 
 logger = logging.getLogger(__name__)
 
-REVIEWS_TABLE_NAME = "steam_reviews"
-REVIEWS_EDITS_TABLE_NAME = "steam_reviews_edits"
-REVIEWS_STAGING_TABLE_NAME = "steam_reviews_staging"
-METRICS_TABLE_NAME = "steam_review_metrics"
-METRICS_STAGING_TABLE_NAME = "steam_review_metrics_staging"
+REVIEWS_TABLE_NAME = "reviews"
+REVIEWS_EDITS_TABLE_NAME = "reviews_edits"
+REVIEWS_STAGING_TABLE_NAME = "reviews_staging"
+METRICS_TABLE_NAME = "review_metrics"
+METRICS_STAGING_TABLE_NAME = "review_metrics_staging"
 REVIEW_STATE_TABLE_NAME = "review_sync_state"
 REVIEW_STATE_STAGING_TABLE_NAME = "review_sync_state_staging"
 

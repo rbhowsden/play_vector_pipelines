@@ -1,12 +1,12 @@
 """BigQuery storage layer for Steam reference tables, game details, and change history.
 
-Tables managed inside `{project}.{dataset}`:
-  - `steam_tags`                — Tag ID -> name lookup (WRITE_TRUNCATE)
-  - `steam_categories`          — Store category ID -> display name lookup (WRITE_TRUNCATE)
-  - `steam_app_details`         — Latest full metadata per appid (clustered by appid)
-  - `steam_app_details_staging` — Ephemeral Parquet batch load staging table
-  - `steam_app_details_history` — Append-only change history (partitioned by DATE(snapshot_at),
-                                  clustered by appid); only appends when content_hash changes.
+Tables managed inside `{project}.{dataset}` (and `{project}.{staging_dataset}`):
+  - `tags`                — Tag ID -> name lookup (WRITE_TRUNCATE)
+  - `categories`          — Store category ID -> display name lookup (WRITE_TRUNCATE)
+  - `app_details`         — Latest full metadata per appid (clustered by appid)
+  - `app_details_staging` — Ephemeral Parquet batch load staging table
+  - `app_details_history` — Append-only change history (partitioned by DATE(snapshot_at),
+                            clustered by appid); only appends when content_hash changes.
 """
 
 from __future__ import annotations
@@ -27,11 +27,11 @@ from .reference import CategoryRecord, TagRecord
 
 logger = logging.getLogger(__name__)
 
-TAGS_TABLE_NAME = "steam_tags"
-CATEGORIES_TABLE_NAME = "steam_categories"
-DETAILS_TABLE_NAME = "steam_app_details"
-DETAILS_STAGING_TABLE_NAME = "steam_app_details_staging"
-DETAILS_HISTORY_TABLE_NAME = "steam_app_details_history"
+TAGS_TABLE_NAME = "tags"
+CATEGORIES_TABLE_NAME = "categories"
+DETAILS_TABLE_NAME = "app_details"
+DETAILS_STAGING_TABLE_NAME = "app_details_staging"
+DETAILS_HISTORY_TABLE_NAME = "app_details_history"
 
 _TAGS_ARROW_SCHEMA = pa.schema(
     [

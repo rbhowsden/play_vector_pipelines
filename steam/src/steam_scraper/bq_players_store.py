@@ -1,21 +1,21 @@
 """BigQuery storage layer for Steam player sync state, summaries, history, and friends.
 
-Tables managed inside `{project}.{dataset}`:
-  - `player_sync_state`            — Master player discovery registry & per-endpoint sync queue
-                                     (integer range-partitioned by `steamid_bucket` 0..999,
-                                     clustered by `steamid`). Seeded via BigQuery MERGE from
-                                     `steam_reviews` (`first_source='review'`) and
-                                     `steam_player_friends` (`first_source='friend'`).
-  - `steam_players`                — Latest fetched player profile summary per `steamid`
-                                     (range-partitioned by `steamid_bucket` 0..999,
-                                     clustered by `steamid`).
-  - `steam_players_staging`        — Ephemeral Parquet batch load staging table (`WRITE_TRUNCATE`).
-  - `steam_players_history`        — Append-only visibility/profile change log
-                                     (DAY-partitioned by `snapshot_at`, clustered by `steamid`).
-  - `steam_player_friends`         — Directed friend edges (`steamid -> friend_steamid`,
-                                     range-partitioned by `steamid_bucket` 0..999,
-                                     clustered by `steamid, friend_steamid`).
-  - `steam_player_friends_staging` — Ephemeral Parquet staging table for friend batch merges.
+Tables managed inside `{project}.{dataset}` (and `{project}.{staging_dataset}`):
+  - `player_sync_state`      — Master player discovery registry & per-endpoint sync queue
+                               (integer range-partitioned by `steamid_bucket` 0..999,
+                               clustered by `steamid`). Seeded via BigQuery MERGE from
+                               `reviews` (`first_source='review'`) and
+                               `player_friends` (`first_source='friend'`).
+  - `players`                — Latest fetched player profile summary per `steamid`
+                               (range-partitioned by `steamid_bucket` 0..999,
+                               clustered by `steamid`).
+  - `players_staging`        — Ephemeral Parquet batch load staging table (`WRITE_TRUNCATE`).
+  - `players_history`        — Append-only visibility/profile change log
+                               (DAY-partitioned by `snapshot_at`, clustered by `steamid`).
+  - `player_friends`         — Directed friend edges (`steamid -> friend_steamid`,
+                               range-partitioned by `steamid_bucket` 0..999,
+                               clustered by `steamid, friend_steamid`).
+  - `player_friends_staging` — Ephemeral Parquet staging table for friend batch merges.
 """
 
 from __future__ import annotations
@@ -38,12 +38,12 @@ from .players import FriendListResult, FriendRecord, PlayerSummaryRecord
 logger = logging.getLogger(__name__)
 
 PLAYER_SYNC_STATE_TABLE_NAME = "player_sync_state"
-PLAYERS_TABLE_NAME = "steam_players"
-PLAYERS_STAGING_TABLE_NAME = "steam_players_staging"
-PLAYERS_HISTORY_TABLE_NAME = "steam_players_history"
-PLAYER_FRIENDS_TABLE_NAME = "steam_player_friends"
-PLAYER_FRIENDS_STAGING_TABLE_NAME = "steam_player_friends_staging"
-PLAYER_FRIENDS_STATE_STAGING_TABLE_NAME = "steam_player_friends_state_staging"
+PLAYERS_TABLE_NAME = "players"
+PLAYERS_STAGING_TABLE_NAME = "players_staging"
+PLAYERS_HISTORY_TABLE_NAME = "players_history"
+PLAYER_FRIENDS_TABLE_NAME = "player_friends"
+PLAYER_FRIENDS_STAGING_TABLE_NAME = "player_friends_staging"
+PLAYER_FRIENDS_STATE_STAGING_TABLE_NAME = "player_friends_state_staging"
 
 NUM_STEAMID_BUCKETS = 1000
 _MIN_VALID_UNIX_TS = 946_684_800  # 2000-01-01T00:00:00Z

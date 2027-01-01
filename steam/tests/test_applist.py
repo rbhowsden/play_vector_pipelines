@@ -136,7 +136,7 @@ class TestAppListClient(unittest.TestCase):
         ]
 
         client = AppListClient(http)
-        apps = client.fetch_apps(if_modified_since=50, max_results=2)
+        apps = client.fetch_apps(max_results=2)
 
         self.assertEqual([a.appid for a in apps], [10, 20, 30])
         self.assertEqual(apps[1].name, "TFC Updated")
@@ -145,7 +145,7 @@ class TestAppListClient(unittest.TestCase):
 
         first_call_params = http.get_json.call_args_list[0].kwargs["params"]
         second_call_params = http.get_json.call_args_list[1].kwargs["params"]
-        self.assertEqual(first_call_params["if_modified_since"], 50)
+        self.assertNotIn("if_modified_since", first_call_params)
         self.assertNotIn("last_appid", first_call_params)
         self.assertEqual(second_call_params["last_appid"], 20)
 

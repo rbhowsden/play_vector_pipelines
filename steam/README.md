@@ -5,28 +5,29 @@ Clean, daily-cadence pipeline for syncing the full Steam game catalog, store met
 ## Pipeline Stages (`run_daily_pipeline.py`)
 
 1. **App ID Discovery (`IStoreService/GetAppList/v1`)**
-   * First run performs a full backfill; daily runs fetch incrementally using `last_watermark - 3600s` (1-hour overlap buffer).
-   * Loads Parquet into `{BQ_STAGING_DATASET}.steam_apps_staging` and runs an idempotent `MERGE` into `steam_apps`, flagging new/modified apps with `needs_detail_refresh = TRUE`.
+   * Always pulls the full Steam catalog (~5 calls/day) so both `last_modified` and `price_change_number` updates (including sales/discounts) are caught every day.
+   * Loads Parquet into `{BQ_STAGING_DATASET}.apps_staging` and runs an idempotent `MERGE` into `apps`, flagging new/modified apps with `needs_detail_refresh = TRUE`.
 2. **Reference Lookups (`GetTagList` & `GetStoreCategories`)**
-   * Refreshes `steam_tags` (~446 tags) and `steam_categories` (~72 categories) in 2 API calls.
+   * Refreshes `tags` (~446 tags) and `categories` (~72 categories) in 2 API calls.
 3. **Chunked Metadata & Change History (`IStoreBrowseService/GetItems/v1`)**
    * Batches 100 App IDs per Steam API call and flushes every 2,500 apps to BigQuery so large backfills are constant-memory and 100% resumable.
-   * Writes latest state into `steam_app_details`, appends a row to `steam_app_details_history` **only when `content_hash` changes**, and resets `needs_detail_refresh = FALSE`.
+   * Writes latest state into `app_details`, appends a row to `app_details_history` **only when `content_hash` changes**, and resets `needs_detail_refresh = FALSE`.
    * Rolling freshness (`--refresh-stale-days 30 --details-limit 10000`) automatically keeps review counts, pricing, and discounts fresh across all 200k+ games on a 30-day cycle after the initial backfill.
 
 ## BigQuery Tables (Auto-Created in `{GCP_PROJECT_ID}.{BQ_DATASET}`; Staging Tables in `{GCP_PROJECT_ID}.{BQ_STAGING_DATASET}`)
 
 | Table | Partition / Cluster | Purpose |
 | :--- | :--- | :--- |
-| `steam_apps` | Clustered by `appid` | Master App ID registry with `first_seen_at`, `last_synced_at`, and `needs_detail_refresh`. |
-| `steam_tags` | — | Tag ID → tag name lookup table. |
-| `steam_categories` | — | Store category ID → display name lookup table. |
-| `steam_app_details` | Clustered by `appid` | Latest full store metadata per app (descriptions, weighted tags, prices, release dates, review stats, pre-resolved cover/screenshot/trailer CDN URLs, `raw_json`). |
-| `steam_app_details_history` | Partitioned by `DATE(snapshot_at)`, clustered by `appid` | Append-only change history for point-in-time ML features (only writes when `content_hash` changes). |
-| `steam_reviews` | Partitioned by `MONTH(timestamp_created)`, clustered by `appid, author_steamid, recommendationid` | Core review table (text, `voted_up`, `refunded`, `playtime_at_review`, timestamps). Only table updated on daily syncs. |
-| `steam_review_metrics` | Partitioned by `MONTH(timestamp_created)`, clustered by `appid, recommendationid` | Disposable query-time signals (`votes_up`, `votes_funny`, `weighted_vote_score`, `comment_count`, `primarily_steam_deck`, live `author_*` stats). Captured once on first insert; safe to `DROP` anytime (pass `--skip-metrics`). |
+| `apps` | Clustered by `appid` | Master App ID registry with `first_seen_at`, `last_synced_at`, and `needs_detail_refresh`. |
+| `tags` | — | Tag ID → tag name lookup table. |
+| `categories` | — | Store category ID → display name lookup table. |
+| `app_details` | Clustered by `appid` | Latest full store metadata per app (descriptions, weighted tags, prices, release dates, review stats, pre-resolved cover/screenshot/trailer CDN URLs, `raw_json`). |
+| `app_details_history` | Partitioned by `DATE(snapshot_at)`, clustered by `appid` | Append-only change history for point-in-time ML features (only writes when `content_hash` changes). |
+| `reviews` | Partitioned by `YEAR(timestamp_created)`, clustered by `appid, author_steamid, recommendationid` | Core review table (text, `voted_up`, `refunded`, `playtime_at_review`, timestamps). |
+| `reviews_edits` | Partitioned by `YEAR(timestamp_updated)`, clustered by `appid, recommendationid, timestamp_updated` | Append-only edited review snapshots from incremental runs. |
+| `review_metrics` | Partitioned by `YEAR(timestamp_created)`, clustered by `appid, recommendationid` | Disposable query-time signals (`votes_up`, `votes_funny`, `weighted_vote_score`, `comment_count`, `primarily_steam_deck`, live `author_*` stats). Captured once on first insert; safe to `DROP` anytime (pass `--skip-metrics`). |
 | `review_sync_state` | Clustered by `appid` | Per-game two-track state (`high_watermark_updated_unix`, `backfill_cursor`, `backfill_complete`, velocity `tier`). |
-| `pipeline_runs` | — | Audit log and incremental watermark store. |
+| `pipeline_runs` | — | Audit log for pipeline sync runs. |
 
 ## Local Setup & Commands
 

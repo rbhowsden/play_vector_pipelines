@@ -123,10 +123,9 @@ def _make_settings() -> Settings:
     return Settings(
         steam_api_key="SECRET_TEST_KEY",
         gcp_project_id="play-vector",
-        bq_dataset="steam_raw",
+        bq_dataset="steam",
         bq_location="US",
         request_interval_seconds=0.0,
-        lookback_seconds=3600,
         applist_page_size=50000,
         include_games=True,
         include_dlc=False,

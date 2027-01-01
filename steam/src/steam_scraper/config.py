@@ -24,7 +24,6 @@ class Settings:
     bq_dataset: str
     bq_location: str
     request_interval_seconds: float
-    lookback_seconds: int
     applist_page_size: int
     include_games: bool
     include_dlc: bool
@@ -78,11 +77,10 @@ class Settings:
                 "GCP_PROJECT_ID is required unless running with --dry-run."
             )
 
-        bq_dataset = os.getenv("BQ_DATASET", "steam_raw").strip()
+        bq_dataset = os.getenv("BQ_DATASET", "steam").strip() or "steam"
         bq_staging_dataset = os.getenv("BQ_STAGING_DATASET", "steam_staging").strip() or "steam_staging"
         bq_location = os.getenv("BQ_LOCATION", "US").strip()
         request_interval = float(os.getenv("STEAM_REQUEST_INTERVAL_SECONDS", "1.0"))
-        lookback_seconds = int(os.getenv("STEAM_LOOKBACK_SECONDS", "3600"))
         page_size = int(os.getenv("STEAM_APPLIST_PAGE_SIZE", "50000"))
         details_batch_size = int(os.getenv("STEAM_DETAILS_BATCH_SIZE", "100"))
         details_flush_size = int(os.getenv("STEAM_DETAILS_FLUSH_SIZE", "2500"))
@@ -106,8 +104,6 @@ class Settings:
             raise ValueError("STEAM_REVIEWS_FLUSH_SIZE must be >= 1.")
         if reviews_overlap_seconds < 0:
             raise ValueError("STEAM_REVIEWS_OVERLAP_SECONDS must be >= 0.")
-        if lookback_seconds < 0:
-            raise ValueError("STEAM_LOOKBACK_SECONDS must be >= 0.")
 
         return cls(
             steam_api_key=steam_api_key,
@@ -116,7 +112,6 @@ class Settings:
             bq_staging_dataset=bq_staging_dataset,
             bq_location=bq_location,
             request_interval_seconds=request_interval,
-            lookback_seconds=lookback_seconds,
             applist_page_size=page_size,
             include_games=_parse_bool(os.getenv("STEAM_INCLUDE_GAMES"), True),
             include_dlc=_parse_bool(os.getenv("STEAM_INCLUDE_DLC"), False),

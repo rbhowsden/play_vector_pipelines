@@ -62,10 +62,9 @@ def _make_settings() -> Settings:
     return Settings(
         steam_api_key="SECRET_KEY",
         gcp_project_id="play-vector",
-        bq_dataset="steam_raw",
+        bq_dataset="steam",
         bq_location="US",
         request_interval_seconds=0.0,
-        lookback_seconds=3600,
         applist_page_size=50000,
         include_games=True,
         include_dlc=False,
@@ -229,19 +228,19 @@ class TestReviewsClientAndSchemas(unittest.TestCase):
             for call in mock_bq.create_table.call_args_list
         }
         self.assertEqual(
-            created["steam_reviews"].time_partitioning.type_,
+            created["reviews"].time_partitioning.type_,
             bigquery.TimePartitioningType.YEAR,
         )
         self.assertEqual(
-            created["steam_reviews_edits"].time_partitioning.type_,
+            created["reviews_edits"].time_partitioning.type_,
             bigquery.TimePartitioningType.YEAR,
         )
         self.assertEqual(
-            created["steam_reviews_edits"].time_partitioning.field,
+            created["reviews_edits"].time_partitioning.field,
             "timestamp_updated",
         )
         self.assertEqual(
-            created["steam_review_metrics"].time_partitioning.type_,
+            created["review_metrics"].time_partitioning.type_,
             bigquery.TimePartitioningType.YEAR,
         )
 
@@ -264,12 +263,12 @@ class TestReviewsClientAndSchemas(unittest.TestCase):
         self.assertEqual(stats.reviews_updated, 1)
         self.assertEqual(stats.metrics_inserted, 1)
         loaded_tables = [call.args[1] for call in mock_bq.load_table_from_file.call_args_list]
-        self.assertIn("p.d.steam_reviews", loaded_tables)
-        self.assertIn("p.d.steam_review_metrics", loaded_tables)
-        self.assertIn("p.d.steam_reviews_edits", loaded_tables)
-        # Only review_sync_state MERGE should run; zero queries against steam_reviews.
+        self.assertIn("p.d.reviews", loaded_tables)
+        self.assertIn("p.d.review_metrics", loaded_tables)
+        self.assertIn("p.d.reviews_edits", loaded_tables)
+        # Only review_sync_state MERGE should run; zero queries against reviews.
         for q_call in mock_bq.query.call_args_list:
-            self.assertNotIn("steam_reviews`", q_call.args[0])
+            self.assertNotIn("p.d.reviews`", q_call.args[0])
 
     def test_verify_batch_integrity_passes_and_catches_mismatch(self) -> None:
         mock_bq = MagicMock()

@@ -1,18 +1,18 @@
 """BigQuery storage layer for Steam player owned-games snapshots and observation logs.
 
-Tables managed inside `{project}.{dataset}`:
-  - `steam_player_games_snapshots`     — Flat append-only dated library snapshots, 1 row per
-                                         `(steamid, appid, snapshot_at)` (DAY-partitioned by `dt`,
-                                         clustered by `steamid, appid`). Pure `WRITE_APPEND`
-                                         (0 query bytes scanned on ingest).
-  - `steam_player_games_sync_log`      — Append-only observation header, 1 row per player check
-                                         (DAY-partitioned by `dt`, clustered by `steamid`),
-                                         capturing exact observation dates even for 0-game or
-                                         newly-private libraries.
-  - `steam_player_games_state_staging` — Ephemeral `WRITE_TRUNCATE` staging table used to
-                                         bucket-pruned `MERGE` `owned_games_public`,
-                                         `owned_games_synced_at`, and `last_played_at` back into
-                                         `player_sync_state`.
+Tables managed inside `{project}.{dataset}` (and `{project}.{staging_dataset}`):
+  - `player_games_snapshots`     — Flat append-only dated library snapshots, 1 row per
+                                   `(steamid, appid, snapshot_at)` (DAY-partitioned by `dt`,
+                                   clustered by `steamid, appid`). Pure `WRITE_APPEND`
+                                   (0 query bytes scanned on ingest).
+  - `player_games_sync_log`      — Append-only observation header, 1 row per player check
+                                   (DAY-partitioned by `dt`, clustered by `steamid`),
+                                   capturing exact observation dates even for 0-game or
+                                   newly-private libraries.
+  - `player_games_state_staging` — Ephemeral `WRITE_TRUNCATE` staging table used to
+                                   bucket-pruned `MERGE` `owned_games_public`,
+                                   `owned_games_synced_at`, and `last_played_at` back into
+                                   `player_sync_state`.
 """
 
 from __future__ import annotations
@@ -37,9 +37,9 @@ from .players import OwnedGameRecord, OwnedGamesResult
 
 logger = logging.getLogger(__name__)
 
-OWNED_GAMES_SNAPSHOTS_TABLE_NAME = "steam_player_games_snapshots"
-OWNED_GAMES_SYNC_LOG_TABLE_NAME = "steam_player_games_sync_log"
-OWNED_GAMES_STATE_STAGING_TABLE_NAME = "steam_player_games_state_staging"
+OWNED_GAMES_SNAPSHOTS_TABLE_NAME = "player_games_snapshots"
+OWNED_GAMES_SYNC_LOG_TABLE_NAME = "player_games_sync_log"
+OWNED_GAMES_STATE_STAGING_TABLE_NAME = "player_games_state_staging"
 
 _MIN_VALID_UNIX_TS = 946_684_800  # 2000-01-01T00:00:00Z
 _MAX_VALID_UNIX_TS = 4_102_444_800  # 2100-01-01T00:00:00Z

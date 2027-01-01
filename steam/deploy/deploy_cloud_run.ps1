@@ -18,7 +18,7 @@
 param(
     [string]$ProjectId = "play-vector",
     [string]$Region = "us-central1",
-    [string]$BqDataset = "steam_raw",
+    [string]$BqDataset = "steam",
     [string]$BqStagingDataset = "steam_staging",
     [string]$BqLocation = "US",
     [string]$JobName = "steam-daily-sync",

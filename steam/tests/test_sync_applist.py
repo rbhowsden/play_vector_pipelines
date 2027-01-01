@@ -23,17 +23,16 @@ from steam_scraper.bq_store import (
     run_record_to_arrow_table,
 )
 from steam_scraper.config import Settings
-from steam_scraper.sync_applist import compute_if_modified_since, run_applist_sync
+from steam_scraper.sync_applist import run_applist_sync
 
 
 def _make_settings() -> Settings:
     return Settings(
         steam_api_key="TEST_SECRET_KEY",
         gcp_project_id="my-gcp-project",
-        bq_dataset="steam_raw",
+        bq_dataset="steam",
         bq_location="US",
         request_interval_seconds=0.0,
-        lookback_seconds=3600,
         applist_page_size=50000,
         include_games=True,
         include_dlc=False,
@@ -88,39 +87,20 @@ class TestBigQuerySerialization(unittest.TestCase):
         self.assertIsNone(restored.column("if_modified_since_unix").to_pylist()[0])
 
     def test_merge_sql_flags_needs_detail_refresh_on_change_and_insert(self) -> None:
-        sql = build_merge_sql("proj.ds.steam_apps", "proj.ds.steam_apps_staging")
+        sql = build_merge_sql("proj.steam.apps", "proj.steam_staging.apps_staging")
         self.assertIn("IS DISTINCT FROM", sql)
         self.assertIn("needs_detail_refresh = TRUE", sql)
-        self.assertIn("MERGE `proj.ds.steam_apps` AS T", sql)
+        self.assertIn("MERGE `proj.steam.apps` AS T", sql)
 
 
 class TestSyncOrchestration(unittest.TestCase):
-    def test_compute_if_modified_since(self) -> None:
-        self.assertEqual(
-            compute_if_modified_since(None, full=False, explicit_since=None, lookback_seconds=3600),
-            ("FULL", None),
-        )
-        self.assertEqual(
-            compute_if_modified_since(10000, full=False, explicit_since=None, lookback_seconds=3600),
-            ("INCREMENTAL", 6400),
-        )
-        self.assertEqual(
-            compute_if_modified_since(10000, full=True, explicit_since=None, lookback_seconds=3600),
-            ("FULL", None),
-        )
-        self.assertEqual(
-            compute_if_modified_since(10000, full=False, explicit_since=500, lookback_seconds=3600),
-            ("INCREMENTAL", 500),
-        )
-
-    def test_first_run_performs_full_sync_and_records_watermark(self) -> None:
+    def test_run_always_performs_full_sync_and_records_run(self) -> None:
         fixed_now = datetime(2026, 12, 11, 8, 0, 0, tzinfo=timezone.utc)
         applist = MagicMock()
         applist.fetch_apps.return_value = [
             AppRecord(1145360, "Hades", "game", 1758127023, 10),
         ]
         store = MagicMock()
-        store.get_last_watermark.return_value = None
         store.upsert_apps.return_value = MergeStats(inserted=1, updated=0)
 
         result = run_applist_sync(
@@ -131,21 +111,19 @@ class TestSyncOrchestration(unittest.TestCase):
         )
 
         self.assertEqual(result.sync_mode, "FULL")
-        self.assertIsNone(result.if_modified_since_unix)
-        self.assertEqual(result.watermark_unix, int(fixed_now.timestamp()))
         self.assertEqual(result.apps_inserted, 1)
         store.ensure_tables.assert_called_once()
         store.upsert_apps.assert_called_once()
         store.record_run.assert_called_once()
         recorded: PipelineRunRecord = store.record_run.call_args[0][0]
         self.assertEqual(recorded.status, "SUCCESS")
+        self.assertIsNone(recorded.if_modified_since_unix)
 
-    def test_incremental_run_uses_watermark_minus_lookback_and_skips_empty_upsert(self) -> None:
+    def test_empty_fetch_skips_upsert_and_records_success(self) -> None:
         fixed_now = datetime(2026, 12, 12, 8, 0, 0, tzinfo=timezone.utc)
         applist = MagicMock()
         applist.fetch_apps.return_value = []
         store = MagicMock()
-        store.get_last_watermark.return_value = 1_700_003_600
 
         result = run_applist_sync(
             _make_settings(),
@@ -154,8 +132,7 @@ class TestSyncOrchestration(unittest.TestCase):
             now_fn=lambda: fixed_now,
         )
 
-        self.assertEqual(result.sync_mode, "INCREMENTAL")
-        self.assertEqual(result.if_modified_since_unix, 1_700_000_000)
+        self.assertEqual(result.sync_mode, "FULL")
         self.assertEqual(result.apps_fetched, 0)
         store.upsert_apps.assert_not_called()
         store.record_run.assert_called_once()
@@ -165,7 +142,6 @@ class TestSyncOrchestration(unittest.TestCase):
         applist = MagicMock()
         applist.fetch_apps.side_effect = RuntimeError("boom key=TEST_SECRET_KEY")
         store = MagicMock()
-        store.get_last_watermark.return_value = 1_700_000_000
 
         with self.assertRaises(RuntimeError):
             run_applist_sync(

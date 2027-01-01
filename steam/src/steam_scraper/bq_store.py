@@ -20,8 +20,8 @@ from .applist import AppRecord
 
 logger = logging.getLogger(__name__)
 
-APPS_TABLE_NAME = "steam_apps"
-STAGING_TABLE_NAME = "steam_apps_staging"
+APPS_TABLE_NAME = "apps"
+STAGING_TABLE_NAME = "apps_staging"
 RUNS_TABLE_NAME = "pipeline_runs"
 
 _STAGING_ARROW_SCHEMA = pa.schema(
@@ -279,25 +279,6 @@ class BigQueryAppStore:
         self._client.create_table(runs_table, exists_ok=True)
 
         logger.info("Verified BigQuery dataset and tables in %s", self.dataset_id)
-
-    def get_last_watermark(self, pipeline_name: str = "applist") -> int | None:
-        """Return the highest watermark_unix from the last successful run, or None if never synced."""
-        sql = f"""
-        SELECT MAX(watermark_unix) AS watermark_unix
-        FROM `{self.runs_table_id}`
-        WHERE pipeline_name = @pipeline_name
-          AND status = 'SUCCESS'
-          AND watermark_unix IS NOT NULL
-        """
-        job_config = bigquery.QueryJobConfig(
-            query_parameters=[
-                bigquery.ScalarQueryParameter("pipeline_name", "STRING", pipeline_name),
-            ]
-        )
-        rows = list(self._client.query(sql, job_config=job_config, location=self._location).result())
-        if not rows or rows[0]["watermark_unix"] is None:
-            return None
-        return int(rows[0]["watermark_unix"])
 
     def upsert_apps(self, apps: Sequence[AppRecord], synced_at: datetime) -> MergeStats:
         """Load apps into the staging table via free Parquet batch load, then MERGE into steam_apps."""

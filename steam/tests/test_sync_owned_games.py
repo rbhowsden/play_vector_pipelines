@@ -116,18 +116,18 @@ class TestOwnedGamesStoreAndSync(unittest.TestCase):
         created_datasets = [call.args[0].dataset_id for call in mock_bq.create_dataset.call_args_list]
         self.assertEqual(created_datasets, ["d", "steam_staging"])
         created = {call.args[0].table_id: call.args[0] for call in mock_bq.create_table.call_args_list}
-        self.assertEqual(created["steam_player_games_state_staging"].dataset_id, "steam_staging")
+        self.assertEqual(created["player_games_state_staging"].dataset_id, "steam_staging")
         self.assertEqual(
-            created["steam_player_games_snapshots"].time_partitioning.type_,
+            created["player_games_snapshots"].time_partitioning.type_,
             bigquery.TimePartitioningType.DAY,
         )
-        self.assertEqual(created["steam_player_games_snapshots"].time_partitioning.field, "dt")
-        self.assertEqual(created["steam_player_games_snapshots"].clustering_fields, ["steamid", "appid"])
+        self.assertEqual(created["player_games_snapshots"].time_partitioning.field, "dt")
+        self.assertEqual(created["player_games_snapshots"].clustering_fields, ["steamid", "appid"])
         self.assertEqual(
-            created["steam_player_games_sync_log"].time_partitioning.type_,
+            created["player_games_sync_log"].time_partitioning.type_,
             bigquery.TimePartitioningType.DAY,
         )
-        self.assertEqual(created["steam_player_games_sync_log"].clustering_fields, ["steamid"])
+        self.assertEqual(created["player_games_sync_log"].clustering_fields, ["steamid"])
 
         bad_tbl = MagicMock()
         bad_tbl.time_partitioning.expiration_ms = 5_184_000_000
@@ -165,9 +165,9 @@ class TestOwnedGamesStoreAndSync(unittest.TestCase):
         self.assertEqual(
             loads,
             [
-                ("p.d.steam_player_games_snapshots", bigquery.WriteDisposition.WRITE_APPEND),
-                ("p.d.steam_player_games_sync_log", bigquery.WriteDisposition.WRITE_APPEND),
-                ("p.steam_staging.steam_player_games_state_staging", bigquery.WriteDisposition.WRITE_TRUNCATE),
+                ("p.d.player_games_snapshots", bigquery.WriteDisposition.WRITE_APPEND),
+                ("p.d.player_games_sync_log", bigquery.WriteDisposition.WRITE_APPEND),
+                ("p.steam_staging.player_games_state_staging", bigquery.WriteDisposition.WRITE_TRUNCATE),
             ],
         )
         sql = mock_bq.query.call_args.args[0]

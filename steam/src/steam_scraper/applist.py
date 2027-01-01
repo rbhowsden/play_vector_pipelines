@@ -66,7 +66,6 @@ class AppListClient:
         self,
         *,
         filters: AppListFilters | None = None,
-        if_modified_since: int | None = None,
         max_results: int = 50000,
         max_pages: int | None = None,
     ) -> list[AppRecord]:
@@ -80,7 +79,6 @@ class AppListClient:
         for app_type in enabled_types:
             records = self._fetch_single_type(
                 app_type=app_type,
-                if_modified_since=if_modified_since,
                 max_results=max_results,
                 max_pages=max_pages,
             )
@@ -105,7 +103,6 @@ class AppListClient:
         self,
         *,
         app_type: str,
-        if_modified_since: int | None,
         max_results: int,
         max_pages: int | None,
     ) -> list[AppRecord]:
@@ -132,8 +129,6 @@ class AppListClient:
                 "include_hardware": "false",
             }
             params[_TYPE_TO_FLAG[app_type]] = "true"
-            if if_modified_since is not None:
-                params["if_modified_since"] = int(if_modified_since)
             if last_appid is not None:
                 params["last_appid"] = last_appid
 

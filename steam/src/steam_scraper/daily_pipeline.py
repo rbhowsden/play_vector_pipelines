@@ -16,12 +16,7 @@ logger = logging.getLogger(__name__)
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Run the daily Steam catalog pipeline (AppList sync + Metadata & History enrichment)."
-    )
-    parser.add_argument(
-        "--full-applist",
-        action="store_true",
-        help="Force a full GetAppList sync instead of incremental watermark sync.",
+        description="Run the daily Steam catalog pipeline (full AppList sync + Metadata & History enrichment)."
     )
     parser.add_argument(
         "--details-limit",
@@ -62,8 +57,8 @@ def main(argv: list[str] | None = None) -> int:
         settings = Settings.from_env(env_file=args.env_file, require_bigquery=True)
 
         if not args.skip_applist:
-            logger.info("=== Step 1/2: Syncing Steam App IDs ===")
-            applist_res = run_applist_sync(settings, full=args.full_applist)
+            logger.info("=== Step 1/2: Syncing Full Steam App List ===")
+            applist_res = run_applist_sync(settings)
             logger.info(
                 "Step 1 complete: mode=%s fetched=%d inserted=%d updated=%d",
                 applist_res.sync_mode,
