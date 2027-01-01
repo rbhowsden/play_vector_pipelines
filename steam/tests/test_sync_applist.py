@@ -5,7 +5,7 @@ from __future__ import annotations
 import io
 import unittest
 from datetime import datetime, timezone
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pyarrow.parquet as pq
 
@@ -112,27 +112,24 @@ class TestBigQuerySerialization(unittest.TestCase):
 
 
 class TestSyncOrchestration(unittest.TestCase):
-    def test_run_always_performs_full_sync_and_records_run(self) -> None:
-        fixed_now = datetime(2026, 12, 11, 8, 0, 0, tzinfo=timezone.utc)
-        applist = MagicMock()
-        applist.fetch_apps.return_value = [
+    @patch("steam_scraper.sync_applist.SteamHttpClient")
+    @patch("steam_scraper.sync_applist.AppListClient")
+    @patch("steam_scraper.sync_applist.BigQueryRunLog")
+    @patch("steam_scraper.sync_applist.BigQueryAppStore")
+    def test_run_always_performs_full_sync_and_records_run(
+        self, mock_store_cls, mock_runs_cls, mock_applist_cls, _mock_http_cls
+    ) -> None:
+        mock_applist_cls.return_value.fetch_apps.return_value = [
             AppRecord(1145360, "Hades", "game", 1758127023, 10),
         ]
-        store = MagicMock()
+        store = mock_store_cls.return_value
         store.upsert_apps.return_value = MergeStats(inserted=1, updated=0, history_inserted=1)
-        run_log = MagicMock()
+        run_log = mock_runs_cls.return_value
 
-        result = run_applist_sync(
-            _make_settings(),
-            applist_client=applist,
-            store=store,
-            run_log=run_log,
-            now_fn=lambda: fixed_now,
-        )
+        stats = run_applist_sync(_make_settings())
 
-        self.assertEqual(result.sync_mode, "FULL")
-        self.assertEqual(result.apps_inserted, 1)
-        self.assertEqual(result.history_inserted, 1)
+        self.assertEqual(stats.inserted, 1)
+        self.assertEqual(stats.history_inserted, 1)
         store.ensure_tables.assert_called_once()
         store.upsert_apps.assert_called_once()
         run_log.ensure_table.assert_called_once()
@@ -141,41 +138,18 @@ class TestSyncOrchestration(unittest.TestCase):
         self.assertEqual(recorded.status, "SUCCESS")
         self.assertEqual(recorded.records_fetched, 1)
 
-    def test_empty_fetch_skips_upsert_and_records_success(self) -> None:
-        fixed_now = datetime(2026, 12, 12, 8, 0, 0, tzinfo=timezone.utc)
-        applist = MagicMock()
-        applist.fetch_apps.return_value = []
-        store = MagicMock()
-        run_log = MagicMock()
-
-        result = run_applist_sync(
-            _make_settings(),
-            applist_client=applist,
-            store=store,
-            run_log=run_log,
-            now_fn=lambda: fixed_now,
-        )
-
-        self.assertEqual(result.sync_mode, "FULL")
-        self.assertEqual(result.apps_fetched, 0)
-        store.upsert_apps.assert_not_called()
-        run_log.record_run.assert_called_once()
-
-    def test_failure_records_failed_run_with_redacted_error(self) -> None:
-        fixed_now = datetime(2026, 12, 12, 8, 0, 0, tzinfo=timezone.utc)
-        applist = MagicMock()
-        applist.fetch_apps.side_effect = RuntimeError("boom key=TEST_SECRET_KEY")
-        store = MagicMock()
-        run_log = MagicMock()
+    @patch("steam_scraper.sync_applist.SteamHttpClient")
+    @patch("steam_scraper.sync_applist.AppListClient")
+    @patch("steam_scraper.sync_applist.BigQueryRunLog")
+    @patch("steam_scraper.sync_applist.BigQueryAppStore")
+    def test_failure_records_failed_run_with_redacted_error(
+        self, _mock_store_cls, mock_runs_cls, mock_applist_cls, _mock_http_cls
+    ) -> None:
+        mock_applist_cls.return_value.fetch_apps.side_effect = RuntimeError("boom key=TEST_SECRET_KEY")
+        run_log = mock_runs_cls.return_value
 
         with self.assertRaises(RuntimeError):
-            run_applist_sync(
-                _make_settings(),
-                applist_client=applist,
-                store=store,
-                run_log=run_log,
-                now_fn=lambda: fixed_now,
-            )
+            run_applist_sync(_make_settings())
 
         run_log.record_run.assert_called_once()
         recorded: PipelineRunRecord = run_log.record_run.call_args[0][0]

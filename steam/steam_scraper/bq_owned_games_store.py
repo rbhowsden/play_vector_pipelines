@@ -33,6 +33,7 @@ from .bq_players_store import (
     _format_bucket_filter,
     compute_steamid_bucket,
 )
+from .bq_runs import ensure_utc as _ensure_utc, table_to_parquet_buffer as _to_parquet_buffer
 from .players import OwnedGameRecord, OwnedGamesResult
 
 logger = logging.getLogger(__name__)
@@ -122,23 +123,10 @@ _SYNC_LOG_BQ_SCHEMA = [
 ]
 
 
-def _ensure_utc(dt: datetime) -> datetime:
-    if dt.tzinfo is None:
-        return dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
-
-
 def _opt_unix_to_utc(unix_ts: int | None) -> datetime | None:
     if unix_ts is None or unix_ts < _MIN_VALID_UNIX_TS or unix_ts > _MAX_VALID_UNIX_TS:
         return None
     return datetime.fromtimestamp(unix_ts, tz=timezone.utc)
-
-
-def _to_parquet_buffer(table: pa.Table) -> io.BytesIO:
-    buf = io.BytesIO()
-    pq.write_table(table, buf, compression="snappy")
-    buf.seek(0)
-    return buf
 
 
 def _dedupe_observations(observations: Sequence[OwnedGamesObservation]) -> list[OwnedGamesObservation]:

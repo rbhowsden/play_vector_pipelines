@@ -60,11 +60,9 @@ def main(argv: list[str] | None = None) -> int:
             logger.info("=== Step 1/2: Syncing Full Steam App List ===")
             applist_res = run_applist_sync(settings)
             logger.info(
-                "Step 1 complete: mode=%s fetched=%d inserted=%d updated=%d history=%d",
-                applist_res.sync_mode,
-                applist_res.apps_fetched,
-                applist_res.apps_inserted,
-                applist_res.apps_updated,
+                "Step 1 complete: inserted=%d updated=%d history=%d",
+                applist_res.inserted,
+                applist_res.updated,
                 applist_res.history_inserted,
             )
 

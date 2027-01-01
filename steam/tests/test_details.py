@@ -5,7 +5,7 @@ from __future__ import annotations
 import io
 import unittest
 from datetime import datetime, timezone
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pyarrow.parquet as pq
 
@@ -242,18 +242,24 @@ class TestDetailsBigQueryAndSync(unittest.TestCase):
         self.assertIsNotNone(job_config.parquet_options)
         self.assertTrue(job_config.parquet_options.enable_list_inference)
 
-    def test_chunked_flush_enriches_and_records_run(self) -> None:
-        fixed_now = datetime(2026, 12, 12, 12, 0, 0, tzinfo=timezone.utc)
-        ref_client = MagicMock()
+    @patch("steam_scraper.sync_details.SteamHttpClient")
+    @patch("steam_scraper.sync_details.StoreReferenceClient")
+    @patch("steam_scraper.sync_details.AppDetailsClient")
+    @patch("steam_scraper.sync_details.BigQueryRunLog")
+    @patch("steam_scraper.sync_details.BigQueryDetailsStore")
+    def test_chunked_flush_enriches_and_records_run(
+        self, mock_det_store_cls, mock_runs_cls, mock_det_client_cls, mock_ref_cls, _mock_http_cls
+    ) -> None:
+        ref_client = mock_ref_cls.return_value
         ref_client.fetch_tags.return_value = [TagRecord(19, "Action")]
         ref_client.fetch_categories.return_value = [CategoryRecord(2, 1, "Single-player", "Single-player")]
 
-        det_client = MagicMock()
+        det_client = mock_det_client_cls.return_value
         det_client.fetch_batch.side_effect = lambda ids: [
             parse_store_item({"id": a, "success": 1, "visible": True, "name": f"Game {a}"}) for a in ids
         ]
 
-        det_store = MagicMock()
+        det_store = mock_det_store_cls.return_value
         det_store.replace_tags.return_value = 1
         det_store.replace_categories.return_value = 1
         det_store.get_pending_appids.return_value = [10, 20, 30, 40, 50]
@@ -263,15 +269,10 @@ class TestDetailsBigQueryAndSync(unittest.TestCase):
             details_updated=0,
             flags_cleared=len(recs),
         )
-        runs_store = MagicMock()
+        runs_store = mock_runs_cls.return_value
 
         res = run_details_sync(
             _make_settings(),  # batch_size=2, flush_size=3 -> 5 apps = 3 API calls, 2 flushes (4 + 1)
-            details_client=det_client,
-            reference_client=ref_client,
-            details_store=det_store,
-            runs_store=runs_store,
-            now_fn=lambda: fixed_now,
         )
 
         self.assertEqual(det_client.fetch_batch.call_count, 3)

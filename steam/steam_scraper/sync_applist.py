@@ -6,8 +6,6 @@ import argparse
 import logging
 import sys
 import uuid
-from collections.abc import Callable
-from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -22,42 +20,18 @@ logger = logging.getLogger(__name__)
 PIPELINE_NAME = "applist"
 
 
-@dataclass(frozen=True)
-class SyncResult:
-    """Summary returned by a completed App ID sync run."""
-
-    run_id: str
-    sync_mode: str
-    apps_fetched: int
-    apps_inserted: int
-    apps_updated: int
-    history_inserted: int
-
-
-def run_applist_sync(
-    settings: Settings,
-    *,
-    applist_client: AppListClient | None = None,
-    store: BigQueryAppStore | None = None,
-    run_log: BigQueryRunLog | None = None,
-    now_fn: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
-) -> SyncResult:
+def run_applist_sync(settings: Settings) -> MergeStats:
     """Fetch the full Steam catalog into staging, log per-field diffs, and MERGE into `apps`."""
     run_id = uuid.uuid4().hex
-    started_at = now_fn()
-    started_at = (
-        started_at.replace(tzinfo=timezone.utc)
-        if started_at.tzinfo is None
-        else started_at.astimezone(timezone.utc)
-    )
+    started_at = datetime.now(timezone.utc)
 
-    bq_store = store or BigQueryAppStore(
+    bq_store = BigQueryAppStore(
         project_id=settings.gcp_project_id or "",
         dataset=settings.bq_dataset,
         staging_dataset=settings.bq_staging_dataset,
         location=settings.bq_location,
     )
-    bq_runs = run_log or BigQueryRunLog(
+    bq_runs = BigQueryRunLog(
         project_id=settings.gcp_project_id or "",
         dataset=settings.bq_dataset,
         location=settings.bq_location,
@@ -65,55 +39,37 @@ def run_applist_sync(
     bq_store.ensure_tables()
     bq_runs.ensure_table()
 
-    logger.info("Starting %s run_id=%s mode=FULL", PIPELINE_NAME, run_id)
-
-    owns_http = applist_client is None
-    http_client: SteamHttpClient | None = None
+    logger.info("Starting %s run_id=%s", PIPELINE_NAME, run_id)
     try:
-        if applist_client is None:
-            http_client = SteamHttpClient(
-                settings.steam_api_key,
-                min_interval_seconds=settings.request_interval_seconds,
-            )
-            client = AppListClient(http_client)
-        else:
-            client = applist_client
+        with SteamHttpClient(
+            settings.steam_api_key,
+            min_interval_seconds=settings.request_interval_seconds,
+        ) as http:
+            apps = AppListClient(http).fetch_apps()
 
-        apps = client.fetch_apps()
-        merge_stats = bq_store.upsert_apps(apps, synced_at=started_at) if apps else MergeStats(0, 0, 0)
-
+        stats = bq_store.upsert_apps(apps, synced_at=started_at)
         bq_runs.record_run(
             PipelineRunRecord(
                 run_id=run_id,
                 pipeline_name=PIPELINE_NAME,
                 sync_mode="FULL",
                 started_at=started_at,
-                finished_at=now_fn(),
+                finished_at=datetime.now(timezone.utc),
                 status="SUCCESS",
                 records_fetched=len(apps),
-                records_inserted=merge_stats.inserted,
-                records_updated=merge_stats.updated,
-                error_message=None,
+                records_inserted=stats.inserted,
+                records_updated=stats.updated,
             )
         )
-
         logger.info(
             "Sync SUCCESS run_id=%s fetched=%d inserted=%d updated=%d history=%d",
             run_id,
             len(apps),
-            merge_stats.inserted,
-            merge_stats.updated,
-            merge_stats.history_inserted,
+            stats.inserted,
+            stats.updated,
+            stats.history_inserted,
         )
-        return SyncResult(
-            run_id=run_id,
-            sync_mode="FULL",
-            apps_fetched=len(apps),
-            apps_inserted=merge_stats.inserted,
-            apps_updated=merge_stats.updated,
-            history_inserted=merge_stats.history_inserted,
-        )
-
+        return stats
     except Exception as exc:
         safe_msg = redact_secrets(str(exc), settings.steam_api_key)[:1000]
         logger.error("Sync FAILED run_id=%s: %s", run_id, safe_msg)
@@ -124,7 +80,7 @@ def run_applist_sync(
                     pipeline_name=PIPELINE_NAME,
                     sync_mode="FULL",
                     started_at=started_at,
-                    finished_at=now_fn(),
+                    finished_at=datetime.now(timezone.utc),
                     status="FAILED",
                     records_fetched=0,
                     records_inserted=0,
@@ -135,9 +91,6 @@ def run_applist_sync(
         except Exception as record_exc:
             logger.warning("Could not write FAILED run audit row to BigQuery: %s", record_exc)
         raise
-    finally:
-        if owns_http and http_client is not None:
-            http_client.close()
 
 
 def main(argv: list[str] | None = None) -> int:

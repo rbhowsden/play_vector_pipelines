@@ -33,6 +33,7 @@ import pyarrow.parquet as pq
 from google.cloud import bigquery
 
 from .bq_reviews_store import REVIEWS_TABLE_NAME
+from .bq_runs import ensure_utc as _ensure_utc, table_to_parquet_buffer as _to_parquet_buffer
 from .players import FriendListResult, FriendRecord, PlayerSummaryRecord
 
 logger = logging.getLogger(__name__)
@@ -384,12 +385,6 @@ _NON_PK_PLAYER_COLUMNS = [
 ]
 
 
-def _ensure_utc(dt: datetime) -> datetime:
-    if dt.tzinfo is None:
-        return dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
-
-
 def _unix_to_utc(ts: int | None) -> datetime | None:
     if ts is None or ts < _MIN_VALID_UNIX_TS or ts > _MAX_VALID_UNIX_TS:
         return None
@@ -397,13 +392,6 @@ def _unix_to_utc(ts: int | None) -> datetime | None:
         return datetime.fromtimestamp(ts, tz=timezone.utc)
     except (OverflowError, OSError, ValueError):
         return None
-
-
-def _to_parquet_buffer(table: pa.Table) -> io.BytesIO:
-    buf = io.BytesIO()
-    pq.write_table(table, buf, compression="snappy")
-    buf.seek(0)
-    return buf
 
 
 def players_to_arrow_table(
