@@ -580,7 +580,7 @@ def main(argv: list[str] | None = None) -> int:
         explicit_ids = [s.strip() for s in args.steamids.split(",") if s.strip()]
 
     need_bq = (not args.dry_run) or (explicit_ids is None)
-    default_env = Path(__file__).resolve().parents[2] / ".env"
+    default_env = Path(__file__).resolve().parents[1] / ".env"
     env_file = args.env_file if args.env_file is not None else (default_env if default_env.exists() else None)
 
     try:

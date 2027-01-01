@@ -127,7 +127,7 @@ try {
         --max-retries 1 `
         --set-env-vars="GCP_PROJECT_ID=$ProjectId,BQ_DATASET=$BqDataset,BQ_STAGING_DATASET=$BqStagingDataset,BQ_LOCATION=$BqLocation,STEAM_REQUEST_INTERVAL_SECONDS=1.0,STEAM_DETAILS_BATCH_SIZE=100,STEAM_DETAILS_FLUSH_SIZE=2500" `
         --set-secrets="STEAM_API_KEY=$SecretName`:latest" `
-        --args="--details-limit,$DetailsLimit,--refresh-stale-days,$RefreshStaleDays" `
+        --args="daily,--details-limit,$DetailsLimit,--refresh-stale-days,$RefreshStaleDays" `
         --quiet
     if ($LASTEXITCODE -ne 0) {
         throw "gcloud run jobs deploy failed with exit code $LASTEXITCODE"

@@ -2,12 +2,8 @@
 
 from __future__ import annotations
 
-import sys
 import unittest
-from pathlib import Path
 from unittest.mock import MagicMock
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from steam_scraper.applist import AppListClient
 from steam_scraper.http_client import SteamApiError, SteamHttpClient, redact_secrets

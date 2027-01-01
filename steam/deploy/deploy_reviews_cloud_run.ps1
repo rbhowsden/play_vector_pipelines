@@ -5,7 +5,7 @@
 .DESCRIPTION
     Reuses the service account (`steam-catalog-job`) and Secret Manager secret (`steam-api-key`)
     created by `deploy_cloud_run.ps1`, and schedules a daily Cloud Run Job running
-    `run_reviews_sync.py` within a time/call budget (default: 105 min/day to stay inside
+    `python -m steam_scraper reviews` within a time/call budget (default: 105 min/day to stay inside
     Cloud Run's 240,000 vCPU-sec/month free tier).
 
 .EXAMPLE
@@ -49,8 +49,7 @@ try {
         --cpu 1 `
         --task-timeout 7200s `
         --max-retries 1 `
-        --command="python" `
-        --args="run_reviews_sync.py,--mode,$Mode,--max-minutes,$MaxMinutes,--max-pages-per-app,$MaxPagesPerApp" `
+        --args="reviews,--mode,$Mode,--max-minutes,$MaxMinutes,--max-pages-per-app,$MaxPagesPerApp" `
         --set-env-vars="GCP_PROJECT_ID=$ProjectId,BQ_DATASET=$BqDataset,BQ_STAGING_DATASET=$BqStagingDataset,BQ_LOCATION=$BqLocation,STEAM_REVIEWS_INTERVAL_SECONDS=0.5,STEAM_REVIEWS_FLUSH_SIZE=10000" `
         --set-secrets="STEAM_API_KEY=$SecretName`:latest" `
         --quiet

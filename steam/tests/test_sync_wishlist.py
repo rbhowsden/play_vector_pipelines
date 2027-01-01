@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import io
 import json
-import sys
 import tempfile
 import unittest
 from datetime import date, datetime, timezone
@@ -14,11 +13,7 @@ from unittest.mock import MagicMock
 import pyarrow.parquet as pq
 from google.cloud import bigquery
 
-SRC_DIR = Path(__file__).resolve().parents[1] / "src"
-if str(SRC_DIR) not in sys.path:
-    sys.path.insert(0, str(SRC_DIR))
-
-from steam_scraper.bq_wishlist_store import (  # noqa: E402
+from steam_scraper.bq_wishlist_store import (
     BigQueryWishlistStore,
     WishlistFlushStats,
     WishlistObservation,

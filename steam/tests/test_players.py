@@ -2,17 +2,11 @@
 
 from __future__ import annotations
 
-import sys
 import unittest
-from pathlib import Path
 from unittest.mock import MagicMock
 
-SRC_DIR = Path(__file__).resolve().parents[1] / "src"
-if str(SRC_DIR) not in sys.path:
-    sys.path.insert(0, str(SRC_DIR))
-
-from steam_scraper.http_client import SteamApiError  # noqa: E402
-from steam_scraper.players import (  # noqa: E402
+from steam_scraper.http_client import SteamApiError
+from steam_scraper.players import (
     GET_FRIEND_LIST_URL,
     GET_OWNED_GAMES_URL,
     GET_PLAYER_SUMMARIES_URL,

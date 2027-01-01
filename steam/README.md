@@ -2,7 +2,7 @@
 
 Clean, daily-cadence pipeline for syncing the full Steam game catalog, store metadata, image/screenshot URLs, and change history into BigQuery—ready to run locally or serverless on **GCP Cloud Run Jobs + Cloud Scheduler**.
 
-## Pipeline Stages (`run_daily_pipeline.py`)
+## Pipeline Stages (`python -m steam_scraper daily`)
 
 1. **App ID Discovery (`IStoreService/GetAppList/v1`)**
    * Always pulls the full Steam catalog across all 5 types (`games`, `dlc`, `software`, `videos`, `hardware` — ~10 calls/day) so both `last_modified` and `price_change_number` updates (including sales/discounts) are caught every day.
@@ -40,19 +40,25 @@ Copy-Item .env.example .env
 gcloud auth application-default login
 
 # 3. Catalog + Metadata commands
-python run_applist_sync.py
-python run_details_sync.py --limit 500
-python run_daily_pipeline.py --details-limit 10000 --refresh-stale-days 30
+python -m steam_scraper applist
+python -m steam_scraper details --limit 500
+python -m steam_scraper daily --details-limit 10000 --refresh-stale-days 30
 
 # 4. Reviews backfill (run locally against BigQuery state tables; Ctrl+C flushes cleanly!)
 # Round 1: Breadth-first 5 pages (500 reviews/game) across games with >= 100 reviews
-python run_reviews_sync.py --mode backfill --min-reviews 100 --max-pages-per-app 5 --max-calls 5000
+python -m steam_scraper reviews --mode backfill --min-reviews 100 --max-pages-per-app 5 --max-calls 5000
 
-# Daily incremental updates for already-initialized games (updates ONLY core steam_reviews)
-python run_reviews_sync.py --mode incremental --max-calls 5000
+# Daily incremental updates for already-initialized games (updates ONLY core reviews)
+python -m steam_scraper reviews --mode incremental --max-calls 5000
 
 # Both tracks together (incremental first, remaining budget spent on backfill)
-python run_reviews_sync.py --mode both --max-calls 10000 --max-pages-per-app 10
+python -m steam_scraper reviews --mode both --max-calls 10000 --max-pages-per-app 10
+
+# 5. Player graph, owned games & wishlists
+python -m steam_scraper players
+python -m steam_scraper friends --interval 1.5
+python -m steam_scraper owned-games --interval 2.7
+python -m steam_scraper wishlist
 
 # Run unit tests
 python -m unittest discover -s tests -v

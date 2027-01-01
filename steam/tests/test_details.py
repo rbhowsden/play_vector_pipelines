@@ -3,15 +3,11 @@
 from __future__ import annotations
 
 import io
-import sys
 import unittest
 from datetime import datetime, timezone
-from pathlib import Path
 from unittest.mock import MagicMock
 
 import pyarrow.parquet as pq
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from steam_scraper.bq_details_store import (
     BigQueryDetailsStore,

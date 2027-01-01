@@ -2,17 +2,11 @@
 
 from __future__ import annotations
 
-import sys
 import unittest
 from datetime import datetime, timezone
-from pathlib import Path
 from unittest.mock import MagicMock
 
-SRC_DIR = Path(__file__).resolve().parents[1] / "src"
-if str(SRC_DIR) not in sys.path:
-    sys.path.insert(0, str(SRC_DIR))
-
-from steam_scraper.bq_players_store import (  # noqa: E402
+from steam_scraper.bq_players_store import (
     PlayersFlushStats,
     build_friends_merge_sql,
     build_players_history_insert_sql,

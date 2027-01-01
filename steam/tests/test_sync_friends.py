@@ -2,25 +2,19 @@
 
 from __future__ import annotations
 
-import sys
 import unittest
 from datetime import datetime, timezone
-from pathlib import Path
 from unittest.mock import MagicMock
 
-SRC_DIR = Path(__file__).resolve().parents[1] / "src"
-if str(SRC_DIR) not in sys.path:
-    sys.path.insert(0, str(SRC_DIR))
-
-from steam_scraper.bq_players_store import (  # noqa: E402
+from steam_scraper.bq_players_store import (
     BigQueryPlayersStore,
     FriendsSyncFlushStats,
     build_friends_sync_state_update_sql,
     friend_results_to_state_arrow_table,
 )
-from steam_scraper.http_client import SteamApiError  # noqa: E402
-from steam_scraper.players import FriendListResult, FriendRecord  # noqa: E402
-from steam_scraper.sync_friends import sync_player_friends  # noqa: E402
+from steam_scraper.http_client import SteamApiError
+from steam_scraper.players import FriendListResult, FriendRecord
+from steam_scraper.sync_friends import sync_player_friends
 
 
 class TestFriendsStoreExtensions(unittest.TestCase):
