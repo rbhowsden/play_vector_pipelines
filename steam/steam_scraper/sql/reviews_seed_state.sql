@@ -1,18 +1,20 @@
 MERGE `{state_tbl}` AS T
 USING (
     SELECT
-        appid,
-        IFNULL(review_count, 0) AS catalog_review_count,
+        D.appid,
+        IFNULL(R.review_count, 0) AS catalog_review_count,
         CASE
-            WHEN IFNULL(review_count, 0) >= 10000
-                 OR (release_date IS NOT NULL AND release_date >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 90 DAY))
+            WHEN IFNULL(R.review_count, 0) >= 10000
+                 OR (D.release_date IS NOT NULL AND D.release_date >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 90 DAY))
             THEN 'HOT'
-            WHEN IFNULL(review_count, 0) >= 1000 THEN 'WARM'
+            WHEN IFNULL(R.review_count, 0) >= 1000 THEN 'WARM'
             ELSE 'COLD'
         END AS tier
-    FROM `{details_tbl}`
-    WHERE IFNULL(review_count, 0) > 0
-       OR is_coming_soon = FALSE
+    FROM `{details_tbl}` AS D
+    LEFT JOIN `{ratings_tbl}` AS R
+      ON R.appid = D.appid
+    WHERE IFNULL(R.review_count, 0) > 0
+       OR D.is_coming_soon = FALSE
 ) AS S
 ON T.appid = S.appid
 WHEN MATCHED AND (

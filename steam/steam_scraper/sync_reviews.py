@@ -270,7 +270,12 @@ def run_reviews_sync(
 
     if not skip_state_seed and explicit_appids is None:
         bq.query(
-            load_sql("reviews_seed_state.sql", state_tbl=state_tbl, details_tbl=f"{ds_id}.app_details"),
+            load_sql(
+                "reviews_seed_state.sql",
+                state_tbl=state_tbl,
+                details_tbl=f"{ds_id}.app_details",
+                ratings_tbl=f"{ds_id}.app_ratings",
+            ),
             location=location,
         ).result()
 

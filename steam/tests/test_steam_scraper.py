@@ -18,7 +18,14 @@ from steam_scraper.bq import (
 )
 from steam_scraper.http_client import SteamApiError, SteamHttpClient, redact_secrets
 from steam_scraper.sync_applist import APPS_STAGING_BQ_SCHEMA, fetch_apps
-from steam_scraper.sync_details import DETAILS_STAGING_BQ_SCHEMA, fetch_details_batch, parse_store_item
+from steam_scraper.sync_details import (
+    DETAILS_STAGING_BQ_SCHEMA,
+    MEDIA_BQ_SCHEMA,
+    PRICING_BQ_SCHEMA,
+    RATINGS_BQ_SCHEMA,
+    fetch_details_batch,
+    parse_store_item,
+)
 from steam_scraper.sync_friends import fetch_friend_list
 from steam_scraper.sync_owned_games import (
     OWNED_GAMES_SNAPSHOTS_BQ_SCHEMA,
@@ -132,26 +139,55 @@ class TestAppListAndDetails(unittest.TestCase):
         with self.assertRaises(SteamApiError):
             fetch_apps(http)
 
-    def test_details_parse_hash_stubbing_and_parquet(self):
+    def test_details_4_table_split_quirks_pricing_hash_and_parquet(self):
         sample = {
-            "appid": 1145360, "success": 1, "visible": True, "name": "Hades",
-            "best_purchase_option": {"final_price_in_cents": "1249", "original_price_in_cents": "2499", "discount_pct": 50},
-            "assets": {"asset_url_format": "steam/apps/1145360/${FILENAME}?t=1", "library_capsule": "cap.jpg"},
-            "screenshots": {"all_ages_screenshots": [{"filename": "steam/apps/1145360/ss_1.jpg?t=1"}]},
-            "trailers": {"highlights": [{"microtrailer": [{"filename": "1145360/m.mp4", "type": "video/mp4"}], "adaptive_trailers": [{"cdn_path": "1145360/h.m3u8", "encoding": "hls_h264"}]}]},
+            "appid": 1145360, "success": 1, "visible": True, "name": "Hades", "is_coming_soon": True,
+            "store_url_slug": "Hades", "related_items": {"parent_appid": 100},
+            "platforms": {"windows": True, "steamos_linux": True, "vr_support": {"valve_index": True, "vrhmd_only": True}, "steam_frame_compat_category": 1, "steam_machine_compat_category": 3},
+            "basic_info": {"developers": [{"name": "Supergiant", "creator_clan_account_id": 42}]},
+            "best_purchase_option": {
+                "packageid": 1, "final_price_in_cents": "1249", "original_price_in_cents": "2499", "discount_pct": 50,
+                "active_discounts": [{"discount_amount": "1250", "discount_description": "sale", "discount_end_date": 1799085600}],
+            },
+            "reviews": {"counts_all_purchases": True, "summary_filtered": {"review_count": 1000, "percent_positive": 97}, "summary_language_specific": {"review_count": 500, "review_score": 9, "review_score_label": "Overwhelmingly Positive"}},
+            "assets": {"asset_url_format": "steam/apps/1145360/${FILENAME}?t=1", "library_capsule": "cap.jpg", "header_2x": "h2x.jpg", "last_modified": 1790290043},
+            "screenshots": {"all_ages_screenshots": [{"filename": "steam/apps/1145360/ss_1.jpg?t=1"}], "mature_content_screenshots": [{"filename": "steam/apps/1145360/ss_2.jpg?t=1"}]},
+            "trailers": {"highlights": [{"trailer_id": 1, "trailer_name": "Launch", "microtrailer": [{"filename": "1145360/m.mp4", "type": "video/mp4"}], "adaptive_trailers": [{"cdn_path": "1145360/h.m3u8", "encoding": "hls_h264"}]}]},
             "tags": [{"tagid": 19, "weight": 900}],
+            "supported_languages": [{"elanguage": 0, "supported": True, "full_audio": True, "subtitles": True}],
         }
         rec1 = parse_store_item(sample)
-        rec2 = parse_store_item(dict(sample, best_purchase_option={"final_price_in_cents": "2499", "discount_pct": 0}))
-        self.assertNotEqual(rec1["content_hash"], rec2["content_hash"])
-        self.assertTrue(rec1["screenshot_thumb_urls"][0].endswith("ss_1.600x338.jpg?t=1"))
+        self.assertTrue(rec1["details"]["linux"])
+        self.assertTrue(rec1["details"]["is_coming_soon"])
+        self.assertTrue(rec1["details"]["vr_only"])
+        self.assertEqual(rec1["details"]["parent_appid"], 100)
+        self.assertEqual(rec1["details"]["developer_clan_ids"], [42])
+        self.assertEqual(rec1["details"]["steam_frame_compat"], 1)
+        self.assertEqual(rec1["details"]["steam_machine_compat"], 3)
+        self.assertEqual(len(rec1["media"]["mature_screenshot_urls"]), 1)
+        self.assertTrue(rec1["media"]["screenshot_thumb_urls"][0].endswith("ss_1.600x338.jpg?t=1"))
+        self.assertEqual(rec1["ratings"]["english_review_score"], 9)
+
+        # Pricing hash ignores discount_end_date / description noise, changes on price/discount
+        noisy = json.loads(json.dumps(sample))
+        noisy["best_purchase_option"]["active_discounts"][0]["discount_description"] = "different"
+        noisy["best_purchase_option"]["active_discounts"][0]["discount_end_date"] = 1800000000
+        self.assertEqual(rec1["pricing"]["pricing_hash"], parse_store_item(noisy)["pricing"]["pricing_hash"])
+
+        changed = json.loads(json.dumps(sample))
+        changed["best_purchase_option"]["discount_pct"] = 0
+        self.assertNotEqual(rec1["pricing"]["pricing_hash"], parse_store_item(changed)["pricing"]["pricing_hash"])
 
         http = MagicMock()
         http.get_json.return_value = {"response": {"store_items": [{"id": 99, "success": 15, "visible": False}]}}
         batch = fetch_details_batch(http, [99, 88])
-        self.assertEqual([(r["appid"], r["fetch_success_code"]) for r in batch], [(99, 15), (88, 0)])
-        staged = [{**r, "enriched_at": NOW} for r in [rec1, *batch]]
-        self.assertEqual(_roundtrip(staged, DETAILS_STAGING_BQ_SCHEMA).num_rows, 3)
+        self.assertEqual([(s["details"]["appid"], s["details"]["fetch_success_code"]) for s in batch], [(99, 15), (88, 0)])
+
+        all_slices = [rec1, *batch]
+        self.assertEqual(_roundtrip([{**s["details"], "enriched_at": NOW} for s in all_slices], DETAILS_STAGING_BQ_SCHEMA).num_rows, 3)
+        self.assertEqual(_roundtrip([{**s["media"], "updated_at": NOW} for s in all_slices], MEDIA_BQ_SCHEMA).num_rows, 3)
+        self.assertEqual(_roundtrip([{**s["pricing"], "updated_at": NOW} for s in all_slices], PRICING_BQ_SCHEMA).num_rows, 3)
+        self.assertEqual(_roundtrip([{**s["ratings"], "updated_at": NOW} for s in all_slices], RATINGS_BQ_SCHEMA).num_rows, 3)
 
 
 class TestReviews(unittest.TestCase):

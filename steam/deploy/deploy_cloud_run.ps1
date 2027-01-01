@@ -28,7 +28,7 @@ param(
     [string]$SecretName = "steam-api-key",
     [string]$ServiceAccountName = "steam-catalog-job",
     [int]$DetailsLimit = 10000,
-    [int]$RefreshStaleDays = 30
+    [int]$RefreshStaleDays = 7
 )
 
 $ErrorActionPreference = "Stop"

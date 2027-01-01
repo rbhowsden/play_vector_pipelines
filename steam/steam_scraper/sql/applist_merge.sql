@@ -13,7 +13,12 @@ WHEN MATCHED AND (
         last_modified = S.last_modified,
         price_change_number = S.price_change_number,
         updated_at = S.synced_at,
-        needs_detail_refresh = TRUE
+        needs_detail_refresh = IF(
+            T.last_modified IS DISTINCT FROM S.last_modified
+            OR T.price_change_number IS DISTINCT FROM S.price_change_number,
+            TRUE,
+            T.needs_detail_refresh
+        )
 WHEN NOT MATCHED THEN
     INSERT (
         appid,
