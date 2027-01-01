@@ -213,7 +213,7 @@ class TestOwnedGamesStoreAndSync(unittest.TestCase):
         res = sync_player_owned_games(
             players_client=client,
             owned_store=store,
-            app_store=app_store,
+            run_log=app_store,
             mode="both",
             bucket_min=0,
             bucket_max=49,
@@ -230,8 +230,8 @@ class TestOwnedGamesStoreAndSync(unittest.TestCase):
         self.assertEqual(store.flush_owned_games_batch.call_count, 3)
         recorded = app_store.record_run.call_args[0][0]
         self.assertEqual(recorded.pipeline_name, "player_owned_games")
-        self.assertEqual(recorded.status, "success")
-        self.assertEqual(recorded.apps_inserted, 3)
+        self.assertEqual(recorded.status, "SUCCESS")
+        self.assertEqual(recorded.records_inserted, 3)
 
     def test_interrupt_flushes_cleanly_and_failed_flush_does_not_double_flush(self) -> None:
         fixed_now = datetime(2026, 12, 29, 3, 0, 0, tzinfo=timezone.utc)
@@ -248,14 +248,14 @@ class TestOwnedGamesStoreAndSync(unittest.TestCase):
         res = sync_player_owned_games(
             players_client=client,
             owned_store=store,
-            app_store=app_store,
+            run_log=app_store,
             mode="panel",
             now_fn=lambda: fixed_now,
         )
         self.assertTrue(res.interrupted)
         self.assertEqual(res.game_rows_appended, 1)
         store.flush_owned_games_batch.assert_called_once()
-        self.assertEqual(app_store.record_run.call_args[0][0].status, "interrupted")
+        self.assertEqual(app_store.record_run.call_args[0][0].status, "INTERRUPTED")
 
         # Now verify a failing flush is NOT retried in `finally:`.
         client2 = MagicMock()
@@ -269,14 +269,14 @@ class TestOwnedGamesStoreAndSync(unittest.TestCase):
             sync_player_owned_games(
                 players_client=client2,
                 owned_store=store2,
-                app_store=app_store2,
+                run_log=app_store2,
                 mode="panel",
                 flush_players=1,
                 now_fn=lambda: fixed_now,
             )
 
         store2.flush_owned_games_batch.assert_called_once()
-        self.assertEqual(app_store2.record_run.call_args[0][0].status, "failed")
+        self.assertEqual(app_store2.record_run.call_args[0][0].status, "FAILED")
 
     def test_hard_429_flushes_probes_scope_sleeps_and_recovers(self) -> None:
         fixed_now = datetime(2026, 12, 29, 16, 0, 0, tzinfo=timezone.utc)
@@ -306,7 +306,7 @@ class TestOwnedGamesStoreAndSync(unittest.TestCase):
         res = sync_player_owned_games(
             players_client=client,
             owned_store=store,
-            app_store=app_store,
+            run_log=app_store,
             mode="panel",
             cooldown_probe_seconds=300.0,
             max_cooldown_probes=5,
@@ -321,7 +321,7 @@ class TestOwnedGamesStoreAndSync(unittest.TestCase):
         client.fetch_player_summaries.assert_called_once_with(["76561198000000002"], batch_size=1)
         # Flushed once on 429 before sleeping + once at end of wave.
         self.assertEqual(store.flush_owned_games_batch.call_count, 2)
-        self.assertEqual(app_store.record_run.call_args[0][0].status, "success")
+        self.assertEqual(app_store.record_run.call_args[0][0].status, "SUCCESS")
 
 
 if __name__ == "__main__":

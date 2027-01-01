@@ -32,7 +32,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .bq_store import BigQueryAppStore, PipelineRunRecord
+from .bq_runs import BigQueryRunLog, PipelineRunRecord
 from .bq_wishlist_store import (
     VALID_PROFILE_FILTERS,
     BigQueryWishlistStore,
@@ -255,7 +255,7 @@ def sync_player_wishlists(
     *,
     wishlist_client: WishlistClient,
     wishlist_store: BigQueryWishlistStore | None,
-    app_store: BigQueryAppStore | None = None,
+    run_log: BigQueryRunLog | None = None,
     mode: str = DEFAULT_MODE,
     profile_filter: str = DEFAULT_PROFILE_FILTER,
     candidate_ids: list[str] | None = None,
@@ -317,8 +317,8 @@ def sync_player_wishlists(
 
     if wishlist_store is not None and not dry_run:
         wishlist_store.ensure_tables()
-    if app_store is not None and not dry_run:
-        app_store.ensure_tables()
+    if run_log is not None and not dry_run:
+        run_log.ensure_table()
 
     effective_limit = min(limit, max_calls) if max_calls is not None else limit
     effective_wave_size = max(flush_players, wave_size or DEFAULT_WAVE_SIZE)
@@ -472,9 +472,9 @@ def sync_player_wishlists(
         buffered_item_rows = 0
 
     def _record_run(*, status: str, error_message: str | None = None) -> None:
-        if app_store is None or dry_run:
+        if run_log is None or dry_run:
             return
-        app_store.record_run(
+        run_log.record_run(
             PipelineRunRecord(
                 run_id=run_id,
                 pipeline_name=PIPELINE_NAME,
@@ -482,9 +482,9 @@ def sync_player_wishlists(
                 started_at=started_at,
                 finished_at=now_fn(),
                 status=status,
-                apps_fetched=players_processed,
-                apps_inserted=item_rows_appended,
-                apps_updated=sync_state_updated,
+                records_fetched=players_processed,
+                records_inserted=item_rows_appended,
+                records_updated=sync_state_updated,
                 error_message=error_message,
             )
         )
@@ -737,7 +737,7 @@ def sync_player_wishlists(
             except Exception as flush_exc:
                 logger.error("Failed to flush buffered wishlists after error: %s", redact_secrets(str(flush_exc)))
         try:
-            _record_run(status="failed", error_message=redact_secrets(str(exc))[:1000])
+            _record_run(status="FAILED", error_message=redact_secrets(str(exc))[:1000])
         except Exception as rec_exc:
             logger.error("Failed to record failed pipeline run: %s", redact_secrets(str(rec_exc)))
         raise
@@ -745,7 +745,7 @@ def sync_player_wishlists(
         if buffer and not flush_failed:
             _flush()
 
-    _record_run(status="interrupted" if interrupted else "success")
+    _record_run(status="INTERRUPTED" if interrupted else "SUCCESS")
 
     summary_event = {
         "event": "run_summary",
@@ -984,11 +984,10 @@ def main(argv: list[str] | None = None) -> int:
             if need_bq and settings.gcp_project_id
             else None
         )
-        app_store = (
-            BigQueryAppStore(
+        run_log = (
+            BigQueryRunLog(
                 project_id=settings.gcp_project_id,
                 dataset=settings.bq_dataset,
-                staging_dataset=settings.bq_staging_dataset,
                 location=settings.bq_location,
             )
             if (not args.dry_run) and settings.gcp_project_id
@@ -1009,7 +1008,7 @@ def main(argv: list[str] | None = None) -> int:
             result = sync_player_wishlists(
                 wishlist_client=wishlist_client,
                 wishlist_store=wishlist_store,
-                app_store=app_store,
+                run_log=run_log,
                 mode=args.mode,
                 profile_filter=args.profile_filter,
                 candidate_ids=candidate_ids,

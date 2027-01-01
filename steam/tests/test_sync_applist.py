@@ -10,14 +10,13 @@ from unittest.mock import MagicMock
 import pyarrow.parquet as pq
 
 from steam_scraper.applist import AppRecord
+from steam_scraper.bq_runs import PipelineRunRecord, run_record_to_arrow_table
 from steam_scraper.bq_store import (
     BigQueryAppStore,
     MergeStats,
-    PipelineRunRecord,
     apps_to_arrow_table,
     build_apps_history_insert_sql,
     build_merge_sql,
-    run_record_to_arrow_table,
 )
 from steam_scraper.config import Settings
 from steam_scraper.sync_applist import run_applist_sync
@@ -61,10 +60,10 @@ class TestBigQuerySerialization(unittest.TestCase):
             sync_mode="FULL",
             started_at=now,
             finished_at=now,
-            status="SUCCESS",
-            apps_fetched=10,
-            apps_inserted=10,
-            apps_updated=0,
+            status="success",
+            records_fetched=10,
+            records_inserted=10,
+            records_updated=0,
             error_message=None,
         )
         table = run_record_to_arrow_table(rec)
@@ -73,7 +72,9 @@ class TestBigQuerySerialization(unittest.TestCase):
         buf.seek(0)
         restored = pq.read_table(buf)
         self.assertEqual(restored.num_rows, 1)
+        self.assertEqual(restored.column("status").to_pylist()[0], "SUCCESS")
         self.assertIsNone(restored.column("error_message").to_pylist()[0])
+        self.assertIn("records_fetched", restored.column_names)
         self.assertNotIn("if_modified_since_unix", restored.column_names)
         self.assertNotIn("watermark_unix", restored.column_names)
 
@@ -119,11 +120,13 @@ class TestSyncOrchestration(unittest.TestCase):
         ]
         store = MagicMock()
         store.upsert_apps.return_value = MergeStats(inserted=1, updated=0, history_inserted=1)
+        run_log = MagicMock()
 
         result = run_applist_sync(
             _make_settings(),
             applist_client=applist,
             store=store,
+            run_log=run_log,
             now_fn=lambda: fixed_now,
         )
 
@@ -132,44 +135,50 @@ class TestSyncOrchestration(unittest.TestCase):
         self.assertEqual(result.history_inserted, 1)
         store.ensure_tables.assert_called_once()
         store.upsert_apps.assert_called_once()
-        store.record_run.assert_called_once()
-        recorded: PipelineRunRecord = store.record_run.call_args[0][0]
+        run_log.ensure_table.assert_called_once()
+        run_log.record_run.assert_called_once()
+        recorded: PipelineRunRecord = run_log.record_run.call_args[0][0]
         self.assertEqual(recorded.status, "SUCCESS")
+        self.assertEqual(recorded.records_fetched, 1)
 
     def test_empty_fetch_skips_upsert_and_records_success(self) -> None:
         fixed_now = datetime(2026, 12, 12, 8, 0, 0, tzinfo=timezone.utc)
         applist = MagicMock()
         applist.fetch_apps.return_value = []
         store = MagicMock()
+        run_log = MagicMock()
 
         result = run_applist_sync(
             _make_settings(),
             applist_client=applist,
             store=store,
+            run_log=run_log,
             now_fn=lambda: fixed_now,
         )
 
         self.assertEqual(result.sync_mode, "FULL")
         self.assertEqual(result.apps_fetched, 0)
         store.upsert_apps.assert_not_called()
-        store.record_run.assert_called_once()
+        run_log.record_run.assert_called_once()
 
     def test_failure_records_failed_run_with_redacted_error(self) -> None:
         fixed_now = datetime(2026, 12, 12, 8, 0, 0, tzinfo=timezone.utc)
         applist = MagicMock()
         applist.fetch_apps.side_effect = RuntimeError("boom key=TEST_SECRET_KEY")
         store = MagicMock()
+        run_log = MagicMock()
 
         with self.assertRaises(RuntimeError):
             run_applist_sync(
                 _make_settings(),
                 applist_client=applist,
                 store=store,
+                run_log=run_log,
                 now_fn=lambda: fixed_now,
             )
 
-        store.record_run.assert_called_once()
-        recorded: PipelineRunRecord = store.record_run.call_args[0][0]
+        run_log.record_run.assert_called_once()
+        recorded: PipelineRunRecord = run_log.record_run.call_args[0][0]
         self.assertEqual(recorded.status, "FAILED")
         self.assertNotIn("TEST_SECRET_KEY", recorded.error_message or "")
 

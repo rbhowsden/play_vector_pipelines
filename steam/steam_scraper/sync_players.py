@@ -24,7 +24,7 @@ from .bq_players_store import (
     snapshot_for_missing_player,
     snapshot_from_summary,
 )
-from .bq_store import BigQueryAppStore, PipelineRunRecord
+from .bq_runs import BigQueryRunLog, PipelineRunRecord
 from .config import Settings
 from .http_client import SteamHttpClient, redact_secrets
 from .players import MAX_SUMMARIES_PER_CALL, PlayersClient
@@ -63,7 +63,7 @@ def sync_player_summaries(
     *,
     players_client: PlayersClient | None,
     players_store: BigQueryPlayersStore | None,
-    app_store: BigQueryAppStore | None = None,
+    run_log: BigQueryRunLog | None = None,
     candidate_ids: list[str] | None = None,
     seed_from_reviews: bool = False,
     seed_from_friends: bool = False,
@@ -101,8 +101,8 @@ def sync_player_summaries(
 
     if players_store is not None and not dry_run:
         players_store.ensure_tables()
-    if app_store is not None and not dry_run:
-        app_store.ensure_tables()
+    if run_log is not None and not dry_run:
+        run_log.ensure_table()
 
     seeded_reviews = 0
     seeded_friends = 0
@@ -119,18 +119,18 @@ def sync_player_summaries(
 
     if seed_only:
         finished_at = now_fn()
-        if app_store is not None and not dry_run:
-            app_store.record_run(
+        if run_log is not None and not dry_run:
+            run_log.record_run(
                 PipelineRunRecord(
                     run_id=run_id,
                     pipeline_name=PIPELINE_NAME,
                     sync_mode="seed_only",
                     started_at=started_at,
                     finished_at=finished_at,
-                    status="success",
-                    apps_fetched=seeded_reviews + seeded_friends,
-                    apps_inserted=seeded_reviews + seeded_friends,
-                    apps_updated=0,
+                    status="SUCCESS",
+                    records_fetched=seeded_reviews + seeded_friends,
+                    records_inserted=seeded_reviews + seeded_friends,
+                    records_updated=0,
                     error_message=None,
                 )
             )
@@ -223,9 +223,9 @@ def sync_player_summaries(
         buffer.clear()
 
     def _record_run(*, status: str, error_message: str | None = None) -> None:
-        if app_store is None or dry_run:
+        if run_log is None or dry_run:
             return
-        app_store.record_run(
+        run_log.record_run(
             PipelineRunRecord(
                 run_id=run_id,
                 pipeline_name=PIPELINE_NAME,
@@ -233,9 +233,9 @@ def sync_player_summaries(
                 started_at=started_at,
                 finished_at=now_fn(),
                 status=status,
-                apps_fetched=players_processed,
-                apps_inserted=history_rows_inserted,
-                apps_updated=players_merged,
+                records_fetched=players_processed,
+                records_inserted=history_rows_inserted,
+                records_updated=players_merged,
                 error_message=error_message,
             )
         )
@@ -338,7 +338,7 @@ def sync_player_summaries(
             except Exception as flush_exc:
                 logger.error("Failed to flush buffered players after error: %s", redact_secrets(str(flush_exc)))
         try:
-            _record_run(status="failed", error_message=redact_secrets(str(exc))[:1000])
+            _record_run(status="FAILED", error_message=redact_secrets(str(exc))[:1000])
         except Exception as rec_exc:
             logger.error("Failed to record failed pipeline run: %s", redact_secrets(str(rec_exc)))
         raise
@@ -346,7 +346,7 @@ def sync_player_summaries(
         if buffer and not flush_failed:
             _flush()
 
-    _record_run(status="interrupted" if interrupted else "success")
+    _record_run(status="INTERRUPTED" if interrupted else "SUCCESS")
 
     return PlayersSyncResult(
         run_id=run_id,
@@ -501,11 +501,10 @@ def main(argv: list[str] | None = None) -> int:
             if need_bq and settings.gcp_project_id
             else None
         )
-        app_store = (
-            BigQueryAppStore(
+        run_log = (
+            BigQueryRunLog(
                 project_id=settings.gcp_project_id,
                 dataset=settings.bq_dataset,
-                staging_dataset=settings.bq_staging_dataset,
                 location=settings.bq_location,
             )
             if (not args.dry_run) and settings.gcp_project_id
@@ -516,7 +515,7 @@ def main(argv: list[str] | None = None) -> int:
             result = sync_player_summaries(
                 players_client=None,
                 players_store=players_store,
-                app_store=app_store,
+                run_log=run_log,
                 seed_from_reviews=args.seed_from_reviews,
                 seed_from_friends=args.seed_from_friends,
                 seed_only=True,
@@ -533,7 +532,7 @@ def main(argv: list[str] | None = None) -> int:
                 result = sync_player_summaries(
                     players_client=players_client,
                     players_store=players_store,
-                    app_store=app_store,
+                    run_log=run_log,
                     candidate_ids=candidate_ids,
                     seed_from_reviews=args.seed_from_reviews,
                     seed_from_friends=args.seed_from_friends,

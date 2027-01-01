@@ -14,7 +14,7 @@ from pathlib import Path
 import pyarrow.parquet as pq
 
 from .bq_details_store import BigQueryDetailsStore, details_to_arrow_table
-from .bq_store import BigQueryAppStore, PipelineRunRecord
+from .bq_runs import BigQueryRunLog, PipelineRunRecord
 from .config import Settings
 from .details import AppDetailRecord, AppDetailsClient
 from .http_client import SteamHttpClient, redact_secrets
@@ -57,7 +57,7 @@ def run_details_sync(
     details_client: AppDetailsClient | None = None,
     reference_client: StoreReferenceClient | None = None,
     details_store: BigQueryDetailsStore | None = None,
-    runs_store: BigQueryAppStore | None = None,
+    runs_store: BigQueryRunLog | None = None,
     now_fn: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
 ) -> DetailsSyncResult:
     """Enrich pending Steam apps into `steam_app_details` + `steam_app_details_history`."""
@@ -72,7 +72,7 @@ def run_details_sync(
         started_at = started_at.astimezone(timezone.utc)
 
     bq_details: BigQueryDetailsStore | None = None
-    bq_runs: BigQueryAppStore | None = None
+    bq_runs: BigQueryRunLog | None = None
 
     if not dry_run:
         bq_details = details_store or BigQueryDetailsStore(
@@ -81,13 +81,12 @@ def run_details_sync(
             staging_dataset=settings.bq_staging_dataset,
             location=settings.bq_location,
         )
-        bq_runs = runs_store or BigQueryAppStore(
+        bq_runs = runs_store or BigQueryRunLog(
             project_id=settings.gcp_project_id or "",
             dataset=settings.bq_dataset,
-            staging_dataset=settings.bq_staging_dataset,
             location=settings.bq_location,
         )
-        bq_runs.ensure_tables()
+        bq_runs.ensure_table()
         bq_details.ensure_tables()
 
     owns_http = details_client is None or (not skip_reference and reference_client is None)
@@ -231,9 +230,9 @@ def run_details_sync(
                 started_at=started_at,
                 finished_at=finished_at,
                 status="SUCCESS",
-                apps_fetched=apps_fetched,
-                apps_inserted=details_inserted,
-                apps_updated=details_updated,
+                records_fetched=apps_fetched,
+                records_inserted=details_inserted,
+                records_updated=details_updated,
                 error_message=None,
             )
         )
@@ -273,9 +272,9 @@ def run_details_sync(
                         started_at=started_at,
                         finished_at=now_fn(),
                         status="FAILED",
-                        apps_fetched=apps_fetched,
-                        apps_inserted=details_inserted,
-                        apps_updated=details_updated,
+                        records_fetched=apps_fetched,
+                        records_inserted=details_inserted,
+                        records_updated=details_updated,
                         error_message=safe_msg,
                     )
                 )

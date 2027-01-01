@@ -334,7 +334,7 @@ class TestStaircasePacerAndSync(unittest.TestCase):
             res = sync_player_wishlists(
                 wishlist_client=client,
                 wishlist_store=store,
-                app_store=app_store,
+                run_log=app_store,
                 mode="panel",
                 staircase_intervals=[3.0, 2.0, 1.0],
                 step_minutes=10.0,

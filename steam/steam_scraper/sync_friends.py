@@ -23,7 +23,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .bq_players_store import BigQueryPlayersStore
-from .bq_store import BigQueryAppStore, PipelineRunRecord
+from .bq_runs import BigQueryRunLog, PipelineRunRecord
 from .config import Settings
 from .http_client import SteamApiError, SteamHttpClient, redact_secrets
 from .players import FriendListResult, PlayersClient
@@ -66,7 +66,7 @@ def sync_player_friends(
     *,
     players_client: PlayersClient,
     players_store: BigQueryPlayersStore | None,
-    app_store: BigQueryAppStore | None = None,
+    run_log: BigQueryRunLog | None = None,
     candidate_ids: list[str] | None = None,
     limit: int = DEFAULT_LIMIT,
     bucket: int | None = None,
@@ -104,8 +104,8 @@ def sync_player_friends(
 
     if players_store is not None and not dry_run:
         players_store.ensure_tables()
-    if app_store is not None and not dry_run:
-        app_store.ensure_tables()
+    if run_log is not None and not dry_run:
+        run_log.ensure_table()
 
     effective_limit = limit
     if max_calls is not None:
@@ -258,9 +258,9 @@ def sync_player_friends(
                 )
 
     def _record_run(*, status: str, error_message: str | None = None) -> None:
-        if app_store is None or dry_run:
+        if run_log is None or dry_run:
             return
-        app_store.record_run(
+        run_log.record_run(
             PipelineRunRecord(
                 run_id=run_id,
                 pipeline_name=PIPELINE_NAME,
@@ -268,9 +268,9 @@ def sync_player_friends(
                 started_at=started_at,
                 finished_at=now_fn(),
                 status=status,
-                apps_fetched=players_processed,
-                apps_inserted=friend_edges_merged,
-                apps_updated=sync_state_updated,
+                records_fetched=players_processed,
+                records_inserted=friend_edges_merged,
+                records_updated=sync_state_updated,
                 error_message=error_message,
             )
         )
@@ -411,7 +411,7 @@ def sync_player_friends(
             except Exception as flush_exc:
                 logger.error("Failed to flush buffered friends after error: %s", redact_secrets(str(flush_exc)))
         try:
-            _record_run(status="failed", error_message=redact_secrets(str(exc))[:1000])
+            _record_run(status="FAILED", error_message=redact_secrets(str(exc))[:1000])
         except Exception as rec_exc:
             logger.error("Failed to record failed pipeline run: %s", redact_secrets(str(rec_exc)))
         raise
@@ -419,7 +419,7 @@ def sync_player_friends(
         if buffer and not flush_failed:
             _flush()
 
-    _record_run(status="interrupted" if interrupted else "success")
+    _record_run(status="INTERRUPTED" if interrupted else "SUCCESS")
 
     return FriendsSyncResult(
         run_id=run_id,
@@ -590,7 +590,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     players_store: BigQueryPlayersStore | None = None
-    app_store: BigQueryAppStore | None = None
+    run_log: BigQueryRunLog | None = None
     if need_bq and settings.gcp_project_id:
         players_store = BigQueryPlayersStore(
             project_id=settings.gcp_project_id,
@@ -599,10 +599,9 @@ def main(argv: list[str] | None = None) -> int:
             location=settings.bq_location,
         )
     if (not args.dry_run) and settings.gcp_project_id:
-        app_store = BigQueryAppStore(
+        run_log = BigQueryRunLog(
             project_id=settings.gcp_project_id,
             dataset=settings.bq_dataset,
-            staging_dataset=settings.bq_staging_dataset,
             location=settings.bq_location,
         )
 
@@ -618,7 +617,7 @@ def main(argv: list[str] | None = None) -> int:
             result = sync_player_friends(
                 players_client=players_client,
                 players_store=players_store,
-                app_store=app_store,
+                run_log=run_log,
                 candidate_ids=explicit_ids,
                 limit=args.limit,
                 bucket=args.bucket,

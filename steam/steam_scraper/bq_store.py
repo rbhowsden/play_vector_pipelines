@@ -1,29 +1,27 @@
-"""BigQuery storage layer for Steam App IDs and daily sync watermarks.
+"""BigQuery storage layer for `steam.apps` and `steam.apps_history`.
 
-Uses free Parquet batch load jobs + SQL MERGE (zero streaming inserts) so daily
-syncs stay idempotent, strongly typed, and essentially free at Steam catalog scale.
+Uses free Parquet batch load jobs into `steam_staging.apps_staging`, logs per-field
+changes into `apps_history`, and runs an idempotent SQL MERGE into `apps`.
 """
 
 from __future__ import annotations
 
-import io
 import logging
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Sequence
 
 import pyarrow as pa
-import pyarrow.parquet as pq
 from google.cloud import bigquery
 
 from .applist import AppRecord
+from .bq_runs import ensure_utc, table_to_parquet_buffer
 
 logger = logging.getLogger(__name__)
 
 APPS_TABLE_NAME = "apps"
 APPS_HISTORY_TABLE_NAME = "apps_history"
 STAGING_TABLE_NAME = "apps_staging"
-RUNS_TABLE_NAME = "pipeline_runs"
 
 _STAGING_ARROW_SCHEMA = pa.schema(
     [
@@ -33,21 +31,6 @@ _STAGING_ARROW_SCHEMA = pa.schema(
         pa.field("last_modified", pa.timestamp("us", tz="UTC"), nullable=True),
         pa.field("price_change_number", pa.int64(), nullable=False),
         pa.field("synced_at", pa.timestamp("us", tz="UTC"), nullable=False),
-    ]
-)
-
-_RUNS_ARROW_SCHEMA = pa.schema(
-    [
-        pa.field("run_id", pa.string(), nullable=False),
-        pa.field("pipeline_name", pa.string(), nullable=False),
-        pa.field("sync_mode", pa.string(), nullable=False),
-        pa.field("started_at", pa.timestamp("us", tz="UTC"), nullable=False),
-        pa.field("finished_at", pa.timestamp("us", tz="UTC"), nullable=False),
-        pa.field("status", pa.string(), nullable=False),
-        pa.field("apps_fetched", pa.int64(), nullable=False),
-        pa.field("apps_inserted", pa.int64(), nullable=False),
-        pa.field("apps_updated", pa.int64(), nullable=False),
-        pa.field("error_message", pa.string(), nullable=True),
     ]
 )
 
@@ -70,19 +53,6 @@ _APPS_HISTORY_BQ_SCHEMA = [
     bigquery.SchemaField("new_value", "STRING", mode="NULLABLE"),
 ]
 
-_RUNS_BQ_SCHEMA = [
-    bigquery.SchemaField("run_id", "STRING", mode="REQUIRED"),
-    bigquery.SchemaField("pipeline_name", "STRING", mode="REQUIRED"),
-    bigquery.SchemaField("sync_mode", "STRING", mode="REQUIRED"),
-    bigquery.SchemaField("started_at", "TIMESTAMP", mode="REQUIRED"),
-    bigquery.SchemaField("finished_at", "TIMESTAMP", mode="REQUIRED"),
-    bigquery.SchemaField("status", "STRING", mode="REQUIRED"),
-    bigquery.SchemaField("apps_fetched", "INT64", mode="REQUIRED"),
-    bigquery.SchemaField("apps_inserted", "INT64", mode="REQUIRED"),
-    bigquery.SchemaField("apps_updated", "INT64", mode="REQUIRED"),
-    bigquery.SchemaField("error_message", "STRING", mode="NULLABLE"),
-]
-
 
 @dataclass(frozen=True)
 class MergeStats:
@@ -93,25 +63,9 @@ class MergeStats:
     history_inserted: int = 0
 
 
-@dataclass(frozen=True)
-class PipelineRunRecord:
-    """Audit record written after every sync run."""
-
-    run_id: str
-    pipeline_name: str
-    sync_mode: str
-    started_at: datetime
-    finished_at: datetime
-    status: str
-    apps_fetched: int
-    apps_inserted: int
-    apps_updated: int
-    error_message: str | None = None
-
-
 def apps_to_arrow_table(apps: Sequence[AppRecord], synced_at: datetime) -> pa.Table:
     """Convert normalized AppRecords into an explicitly typed PyArrow table."""
-    synced_utc = _ensure_utc(synced_at)
+    synced_utc = ensure_utc(synced_at)
     last_modified_ts = [
         datetime.fromtimestamp(a.last_modified_unix, tz=timezone.utc)
         if a.last_modified_unix > 0
@@ -129,38 +83,6 @@ def apps_to_arrow_table(apps: Sequence[AppRecord], synced_at: datetime) -> pa.Ta
         },
         schema=_STAGING_ARROW_SCHEMA,
     )
-
-
-def run_record_to_arrow_table(record: PipelineRunRecord) -> pa.Table:
-    """Convert a single PipelineRunRecord into an explicitly typed PyArrow table."""
-    return pa.table(
-        {
-            "run_id": [record.run_id],
-            "pipeline_name": [record.pipeline_name],
-            "sync_mode": [record.sync_mode],
-            "started_at": [_ensure_utc(record.started_at)],
-            "finished_at": [_ensure_utc(record.finished_at)],
-            "status": [record.status],
-            "apps_fetched": [record.apps_fetched],
-            "apps_inserted": [record.apps_inserted],
-            "apps_updated": [record.apps_updated],
-            "error_message": [record.error_message],
-        },
-        schema=_RUNS_ARROW_SCHEMA,
-    )
-
-
-def _table_to_parquet_buffer(table: pa.Table) -> io.BytesIO:
-    buf = io.BytesIO()
-    pq.write_table(table, buf, compression="snappy")
-    buf.seek(0)
-    return buf
-
-
-def _ensure_utc(dt: datetime) -> datetime:
-    if dt.tzinfo is None:
-        return dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
 
 
 def build_apps_history_insert_sql(
@@ -235,7 +157,7 @@ def build_merge_sql(target_table_id: str, staging_table_id: str) -> str:
 
 
 class BigQueryAppStore:
-    """Manages Steam App ID tables, Parquet batch loading, MERGE upserts, and sync watermarks."""
+    """Manages `apps`, `apps_history`, and Parquet staging loads into BigQuery."""
 
     def __init__(
         self,
@@ -272,12 +194,8 @@ class BigQueryAppStore:
     def staging_table_id(self) -> str:
         return f"{self.staging_dataset_id}.{STAGING_TABLE_NAME}"
 
-    @property
-    def runs_table_id(self) -> str:
-        return f"{self.dataset_id}.{RUNS_TABLE_NAME}"
-
     def ensure_tables(self) -> None:
-        """Create the dataset and tables if they do not already exist."""
+        """Create the datasets and `apps` / `apps_history` tables if missing."""
         dataset_ref = bigquery.Dataset(self.dataset_id)
         dataset_ref.location = self._location
         self._client.create_dataset(dataset_ref, exists_ok=True)
@@ -298,19 +216,14 @@ class BigQueryAppStore:
         apps_history_table.clustering_fields = ["appid", "change_type"]
         self._client.create_table(apps_history_table, exists_ok=True)
 
-        runs_table = bigquery.Table(self.runs_table_id, schema=_RUNS_BQ_SCHEMA)
-        self._client.create_table(runs_table, exists_ok=True)
-
-        logger.info("Verified BigQuery dataset and tables in %s", self.dataset_id)
+        logger.info("Verified BigQuery apps tables in %s", self.dataset_id)
 
     def upsert_apps(self, apps: Sequence[AppRecord], synced_at: datetime) -> MergeStats:
-        """Load apps into the staging table via free Parquet batch load, then MERGE into steam_apps."""
+        """Load apps into staging via free Parquet load, log diffs to `apps_history`, and MERGE into `apps`."""
         if not apps:
-            return MergeStats(inserted=0, updated=0)
+            return MergeStats(inserted=0, updated=0, history_inserted=0)
 
-        arrow_table = apps_to_arrow_table(apps, synced_at=synced_at)
-        parquet_buf = _table_to_parquet_buffer(arrow_table)
-
+        parquet_buf = table_to_parquet_buffer(apps_to_arrow_table(apps, synced_at=synced_at))
         load_config = bigquery.LoadJobConfig(
             source_format=bigquery.SourceFormat.PARQUET,
             write_disposition=bigquery.WriteDisposition.WRITE_TRUNCATE,
@@ -329,7 +242,6 @@ class BigQueryAppStore:
         )
         load_job.result()
 
-        # Log per-field changes into apps_history BEFORE updating apps.
         history_sql = build_apps_history_insert_sql(
             self.apps_history_table_id,
             self.apps_table_id,
@@ -358,20 +270,3 @@ class BigQueryAppStore:
             updated=updated,
             history_inserted=history_inserted,
         )
-
-    def record_run(self, record: PipelineRunRecord) -> None:
-        """Append a run audit/watermark row via free Parquet batch load (no streaming buffer)."""
-        arrow_table = run_record_to_arrow_table(record)
-        parquet_buf = _table_to_parquet_buffer(arrow_table)
-        load_config = bigquery.LoadJobConfig(
-            source_format=bigquery.SourceFormat.PARQUET,
-            write_disposition=bigquery.WriteDisposition.WRITE_APPEND,
-            schema=_RUNS_BQ_SCHEMA,
-        )
-        load_job = self._client.load_table_from_file(
-            parquet_buf,
-            self.runs_table_id,
-            job_config=load_config,
-            location=self._location,
-        )
-        load_job.result()

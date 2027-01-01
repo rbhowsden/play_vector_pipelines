@@ -142,7 +142,7 @@ class TestPlayersStoreAndSync(unittest.TestCase):
         result = sync_player_summaries(
             players_client=None,
             players_store=store,
-            app_store=app_store,
+            run_log=app_store,
             seed_from_reviews=True,
             seed_from_friends=True,
             seed_only=True,
@@ -183,7 +183,7 @@ class TestPlayersStoreAndSync(unittest.TestCase):
         result = sync_player_summaries(
             players_client=client,
             players_store=store,
-            app_store=app_store,
+            run_log=app_store,
             limit=250,
             batch_size=100,
             flush_size=150,
@@ -252,7 +252,7 @@ class TestPlayersStoreAndSync(unittest.TestCase):
         result = sync_player_summaries(
             players_client=client,
             players_store=store,
-            app_store=app_store,
+            run_log=app_store,
             limit=250,
             batch_size=100,
             flush_size=100,
@@ -272,7 +272,7 @@ class TestPlayersStoreAndSync(unittest.TestCase):
             sync_player_summaries(
                 players_client=client,
                 players_store=failing_store,
-                app_store=failing_app_store,
+                run_log=failing_app_store,
                 limit=100,
                 batch_size=100,
                 flush_size=100,
@@ -282,7 +282,7 @@ class TestPlayersStoreAndSync(unittest.TestCase):
         self.assertEqual(failing_store.flush_players_batch.call_count, 1)
         failing_app_store.record_run.assert_called_once()
         recorded = failing_app_store.record_run.call_args.args[0]
-        self.assertEqual(recorded.status, "failed")
+        self.assertEqual(recorded.status, "FAILED")
         self.assertIn("BQ quota error", recorded.error_message)
 
 

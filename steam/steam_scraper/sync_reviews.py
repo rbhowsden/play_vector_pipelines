@@ -17,7 +17,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .bq_reviews_store import AppReviewSyncState, BigQueryReviewsStore, ReviewsFlushStats
-from .bq_store import BigQueryAppStore, PipelineRunRecord
+from .bq_runs import BigQueryRunLog, PipelineRunRecord
 from .config import Settings
 from .http_client import SteamHttpClient, redact_secrets
 from .reviews import FILTER_UPDATED, ReviewRecord, ReviewsClient
@@ -149,7 +149,7 @@ def run_reviews_sync(
     dry_run: bool = False,
     reviews_client: ReviewsClient | None = None,
     reviews_store: BigQueryReviewsStore | None = None,
-    runs_store: BigQueryAppStore | None = None,
+    runs_store: BigQueryRunLog | None = None,
     now_fn: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
     clock_fn: Callable[[], float] = time.monotonic,
 ) -> ReviewsSyncResult:
@@ -172,7 +172,7 @@ def run_reviews_sync(
     )
 
     bq_reviews: BigQueryReviewsStore | None = None
-    bq_runs: BigQueryAppStore | None = None
+    bq_runs: BigQueryRunLog | None = None
     reviews_before = 0
     metrics_before: int | None = None
 
@@ -183,13 +183,12 @@ def run_reviews_sync(
             staging_dataset=settings.bq_staging_dataset,
             location=settings.bq_location,
         )
-        bq_runs = runs_store or BigQueryAppStore(
+        bq_runs = runs_store or BigQueryRunLog(
             project_id=settings.gcp_project_id or "",
             dataset=settings.bq_dataset,
-            staging_dataset=settings.bq_staging_dataset,
             location=settings.bq_location,
         )
-        bq_runs.ensure_tables()
+        bq_runs.ensure_table()
         bq_reviews.ensure_tables(skip_metrics=skip_metrics)
         if not skip_state_seed and explicit_appids is None:
             bq_reviews.sync_state_from_catalog()
@@ -588,9 +587,9 @@ def run_reviews_sync(
                     started_at=started_at,
                     finished_at=finished_at,
                     status="INTERRUPTED" if interrupted else "SUCCESS",
-                    apps_fetched=reviews_fetched,
-                    apps_inserted=reviews_inserted,
-                    apps_updated=reviews_updated,
+                    records_fetched=reviews_fetched,
+                    records_inserted=reviews_inserted,
+                    records_updated=reviews_updated,
                     error_message="Interrupted by user (buffers flushed cleanly)" if interrupted else None,
                 )
             )
@@ -636,9 +635,9 @@ def run_reviews_sync(
                         started_at=started_at,
                         finished_at=_utc_now(now_fn),
                         status="FAILED",
-                        apps_fetched=reviews_fetched,
-                        apps_inserted=reviews_inserted,
-                        apps_updated=reviews_updated,
+                        records_fetched=reviews_fetched,
+                        records_inserted=reviews_inserted,
+                        records_updated=reviews_updated,
                         error_message=safe_msg,
                     )
                 )
