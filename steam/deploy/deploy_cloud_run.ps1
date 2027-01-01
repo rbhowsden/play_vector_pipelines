@@ -19,6 +19,7 @@ param(
     [string]$ProjectId = "play-vector",
     [string]$Region = "us-central1",
     [string]$BqDataset = "steam_raw",
+    [string]$BqStagingDataset = "steam_staging",
     [string]$BqLocation = "US",
     [string]$JobName = "steam-daily-sync",
     [string]$SchedulerName = "steam-daily-sync-trigger",
@@ -124,7 +125,7 @@ try {
         --cpu 1 `
         --task-timeout 3600s `
         --max-retries 1 `
-        --set-env-vars="GCP_PROJECT_ID=$ProjectId,BQ_DATASET=$BqDataset,BQ_LOCATION=$BqLocation,STEAM_REQUEST_INTERVAL_SECONDS=1.0,STEAM_DETAILS_BATCH_SIZE=100,STEAM_DETAILS_FLUSH_SIZE=2500" `
+        --set-env-vars="GCP_PROJECT_ID=$ProjectId,BQ_DATASET=$BqDataset,BQ_STAGING_DATASET=$BqStagingDataset,BQ_LOCATION=$BqLocation,STEAM_REQUEST_INTERVAL_SECONDS=1.0,STEAM_DETAILS_BATCH_SIZE=100,STEAM_DETAILS_FLUSH_SIZE=2500" `
         --set-secrets="STEAM_API_KEY=$SecretName`:latest" `
         --args="--details-limit,$DetailsLimit,--refresh-stale-days,$RefreshStaleDays" `
         --quiet

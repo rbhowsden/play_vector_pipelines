@@ -297,17 +297,23 @@ class BigQueryWishlistStore:
         *,
         project_id: str,
         dataset: str,
+        staging_dataset: str = "steam_staging",
         location: str = "US",
         client: bigquery.Client | None = None,
     ) -> None:
         self._project_id = project_id
         self._dataset = dataset
+        self._staging_dataset = staging_dataset
         self._location = location
         self._client = client or bigquery.Client(project=project_id, location=location)
 
     @property
     def dataset_id(self) -> str:
         return f"{self._project_id}.{self._dataset}"
+
+    @property
+    def staging_dataset_id(self) -> str:
+        return f"{self._project_id}.{self._staging_dataset}"
 
     @property
     def sync_state_table_id(self) -> str:
@@ -323,13 +329,17 @@ class BigQueryWishlistStore:
 
     @property
     def state_staging_table_id(self) -> str:
-        return f"{self.dataset_id}.{WISHLIST_STATE_STAGING_TABLE_NAME}"
+        return f"{self.staging_dataset_id}.{WISHLIST_STATE_STAGING_TABLE_NAME}"
 
     def ensure_tables(self) -> None:
         """Create wishlist snapshot/log/staging tables and ensure `wishlist_synced_at` exists on `player_sync_state`."""
         dataset_ref = bigquery.Dataset(self.dataset_id)
         dataset_ref.location = self._location
         self._client.create_dataset(dataset_ref, exists_ok=True)
+        if self.staging_dataset_id != self.dataset_id:
+            staging_dataset_ref = bigquery.Dataset(self.staging_dataset_id)
+            staging_dataset_ref.location = self._location
+            self._client.create_dataset(staging_dataset_ref, exists_ok=True)
 
         snapshots_tbl = bigquery.Table(self.snapshots_table_id, schema=_SNAPSHOTS_BQ_SCHEMA)
         snapshots_tbl.time_partitioning = bigquery.TimePartitioning(

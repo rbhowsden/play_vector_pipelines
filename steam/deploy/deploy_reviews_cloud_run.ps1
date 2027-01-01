@@ -17,6 +17,7 @@ param(
     [string]$ProjectId = "play-vector",
     [string]$Region = "us-central1",
     [string]$BqDataset = "steam_raw",
+    [string]$BqStagingDataset = "steam_staging",
     [string]$BqLocation = "US",
     [string]$JobName = "steam-reviews-daily",
     [string]$SchedulerName = "steam-reviews-daily-trigger",
@@ -50,7 +51,7 @@ try {
         --max-retries 1 `
         --command="python" `
         --args="run_reviews_sync.py,--mode,$Mode,--max-minutes,$MaxMinutes,--max-pages-per-app,$MaxPagesPerApp" `
-        --set-env-vars="GCP_PROJECT_ID=$ProjectId,BQ_DATASET=$BqDataset,BQ_LOCATION=$BqLocation,STEAM_REVIEWS_INTERVAL_SECONDS=0.5,STEAM_REVIEWS_FLUSH_SIZE=10000" `
+        --set-env-vars="GCP_PROJECT_ID=$ProjectId,BQ_DATASET=$BqDataset,BQ_STAGING_DATASET=$BqStagingDataset,BQ_LOCATION=$BqLocation,STEAM_REVIEWS_INTERVAL_SECONDS=0.5,STEAM_REVIEWS_FLUSH_SIZE=10000" `
         --set-secrets="STEAM_API_KEY=$SecretName`:latest" `
         --quiet
     if ($LASTEXITCODE -ne 0) {

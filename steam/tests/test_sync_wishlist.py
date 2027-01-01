@@ -197,7 +197,10 @@ class TestWishlistStore(unittest.TestCase):
         store = BigQueryWishlistStore(project_id="p", dataset="d", client=mock_bq)
         store.ensure_tables()
 
+        created_datasets = [call.args[0].dataset_id for call in mock_bq.create_dataset.call_args_list]
+        self.assertEqual(created_datasets, ["d", "steam_staging"])
         created = {call.args[0].table_id: call.args[0] for call in mock_bq.create_table.call_args_list}
+        self.assertEqual(created["steam_player_wishlists_state_staging"].dataset_id, "steam_staging")
         self.assertEqual(
             created["steam_player_wishlists_snapshots"].time_partitioning.type_,
             bigquery.TimePartitioningType.DAY,

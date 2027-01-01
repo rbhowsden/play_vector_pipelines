@@ -96,6 +96,7 @@ def run_applist_sync(
         bq_store = store or BigQueryAppStore(
             project_id=settings.gcp_project_id or "",
             dataset=settings.bq_dataset,
+            staging_dataset=settings.bq_staging_dataset,
             location=settings.bq_location,
         )
         bq_store.ensure_tables()

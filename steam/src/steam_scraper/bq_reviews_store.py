@@ -558,17 +558,23 @@ class BigQueryReviewsStore:
         *,
         project_id: str,
         dataset: str,
+        staging_dataset: str = "steam_staging",
         location: str = "US",
         client: bigquery.Client | None = None,
     ) -> None:
         self._project_id = project_id
         self._dataset = dataset
+        self._staging_dataset = staging_dataset
         self._location = location
         self._client = client or bigquery.Client(project=project_id, location=location)
 
     @property
     def dataset_id(self) -> str:
         return f"{self._project_id}.{self._dataset}"
+
+    @property
+    def staging_dataset_id(self) -> str:
+        return f"{self._project_id}.{self._staging_dataset}"
 
     @property
     def details_table_id(self) -> str:
@@ -584,7 +590,7 @@ class BigQueryReviewsStore:
 
     @property
     def reviews_staging_table_id(self) -> str:
-        return f"{self.dataset_id}.{REVIEWS_STAGING_TABLE_NAME}"
+        return f"{self.staging_dataset_id}.{REVIEWS_STAGING_TABLE_NAME}"
 
     @property
     def metrics_table_id(self) -> str:
@@ -592,7 +598,7 @@ class BigQueryReviewsStore:
 
     @property
     def metrics_staging_table_id(self) -> str:
-        return f"{self.dataset_id}.{METRICS_STAGING_TABLE_NAME}"
+        return f"{self.staging_dataset_id}.{METRICS_STAGING_TABLE_NAME}"
 
     @property
     def state_table_id(self) -> str:
@@ -600,13 +606,17 @@ class BigQueryReviewsStore:
 
     @property
     def state_staging_table_id(self) -> str:
-        return f"{self.dataset_id}.{REVIEW_STATE_STAGING_TABLE_NAME}"
+        return f"{self.staging_dataset_id}.{REVIEW_STATE_STAGING_TABLE_NAME}"
 
     def ensure_tables(self, *, skip_metrics: bool = False) -> None:
         """Create reviews, metrics, staging, and sync-state tables if missing."""
         dataset_ref = bigquery.Dataset(self.dataset_id)
         dataset_ref.location = self._location
         self._client.create_dataset(dataset_ref, exists_ok=True)
+        if self.staging_dataset_id != self.dataset_id:
+            staging_dataset_ref = bigquery.Dataset(self.staging_dataset_id)
+            staging_dataset_ref.location = self._location
+            self._client.create_dataset(staging_dataset_ref, exists_ok=True)
 
         # YEAR partitioning keeps ~17 partitions across Steam's history (vs ~200 monthly),
         # staying well under BigQuery's 30,000/day column-partition modification quota.

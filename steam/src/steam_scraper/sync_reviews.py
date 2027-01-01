@@ -180,11 +180,13 @@ def run_reviews_sync(
         bq_reviews = reviews_store or BigQueryReviewsStore(
             project_id=settings.gcp_project_id or "",
             dataset=settings.bq_dataset,
+            staging_dataset=settings.bq_staging_dataset,
             location=settings.bq_location,
         )
         bq_runs = runs_store or BigQueryAppStore(
             project_id=settings.gcp_project_id or "",
             dataset=settings.bq_dataset,
+            staging_dataset=settings.bq_staging_dataset,
             location=settings.bq_location,
         )
         bq_runs.ensure_tables()

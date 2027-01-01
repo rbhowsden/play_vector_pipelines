@@ -31,6 +31,7 @@ class Settings:
     include_software: bool
     include_videos: bool
     include_hardware: bool
+    bq_staging_dataset: str = "steam_staging"
     details_batch_size: int = 100
     details_flush_size: int = 2500
     details_language: str = "english"
@@ -44,6 +45,12 @@ class Settings:
         if not self.gcp_project_id:
             raise ValueError("GCP_PROJECT_ID is required for BigQuery operations.")
         return f"{self.gcp_project_id}.{self.bq_dataset}"
+
+    @property
+    def bq_staging_dataset_id(self) -> str:
+        if not self.gcp_project_id:
+            raise ValueError("GCP_PROJECT_ID is required for BigQuery operations.")
+        return f"{self.gcp_project_id}.{self.bq_staging_dataset}"
 
     @classmethod
     def from_env(
@@ -72,6 +79,7 @@ class Settings:
             )
 
         bq_dataset = os.getenv("BQ_DATASET", "steam_raw").strip()
+        bq_staging_dataset = os.getenv("BQ_STAGING_DATASET", "steam_staging").strip() or "steam_staging"
         bq_location = os.getenv("BQ_LOCATION", "US").strip()
         request_interval = float(os.getenv("STEAM_REQUEST_INTERVAL_SECONDS", "1.0"))
         lookback_seconds = int(os.getenv("STEAM_LOOKBACK_SECONDS", "3600"))
@@ -105,6 +113,7 @@ class Settings:
             steam_api_key=steam_api_key,
             gcp_project_id=gcp_project_id,
             bq_dataset=bq_dataset,
+            bq_staging_dataset=bq_staging_dataset,
             bq_location=bq_location,
             request_interval_seconds=request_interval,
             lookback_seconds=lookback_seconds,

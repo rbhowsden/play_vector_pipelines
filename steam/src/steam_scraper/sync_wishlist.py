@@ -980,6 +980,7 @@ def main(argv: list[str] | None = None) -> int:
             BigQueryWishlistStore(
                 project_id=settings.gcp_project_id,
                 dataset=settings.bq_dataset,
+                staging_dataset=settings.bq_staging_dataset,
                 location=settings.bq_location,
             )
             if need_bq and settings.gcp_project_id
@@ -989,6 +990,7 @@ def main(argv: list[str] | None = None) -> int:
             BigQueryAppStore(
                 project_id=settings.gcp_project_id,
                 dataset=settings.bq_dataset,
+                staging_dataset=settings.bq_staging_dataset,
                 location=settings.bq_location,
             )
             if (not args.dry_run) and settings.gcp_project_id

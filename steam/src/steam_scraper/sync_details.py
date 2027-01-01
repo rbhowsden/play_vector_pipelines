@@ -78,11 +78,13 @@ def run_details_sync(
         bq_details = details_store or BigQueryDetailsStore(
             project_id=settings.gcp_project_id or "",
             dataset=settings.bq_dataset,
+            staging_dataset=settings.bq_staging_dataset,
             location=settings.bq_location,
         )
         bq_runs = runs_store or BigQueryAppStore(
             project_id=settings.gcp_project_id or "",
             dataset=settings.bq_dataset,
+            staging_dataset=settings.bq_staging_dataset,
             location=settings.bq_location,
         )
         bq_runs.ensure_tables()

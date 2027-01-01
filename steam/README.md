@@ -6,7 +6,7 @@ Clean, daily-cadence pipeline for syncing the full Steam game catalog, store met
 
 1. **App ID Discovery (`IStoreService/GetAppList/v1`)**
    * First run performs a full backfill; daily runs fetch incrementally using `last_watermark - 3600s` (1-hour overlap buffer).
-   * Loads Parquet into `steam_apps_staging` and runs an idempotent `MERGE` into `steam_apps`, flagging new/modified apps with `needs_detail_refresh = TRUE`.
+   * Loads Parquet into `{BQ_STAGING_DATASET}.steam_apps_staging` and runs an idempotent `MERGE` into `steam_apps`, flagging new/modified apps with `needs_detail_refresh = TRUE`.
 2. **Reference Lookups (`GetTagList` & `GetStoreCategories`)**
    * Refreshes `steam_tags` (~446 tags) and `steam_categories` (~72 categories) in 2 API calls.
 3. **Chunked Metadata & Change History (`IStoreBrowseService/GetItems/v1`)**
@@ -14,16 +14,14 @@ Clean, daily-cadence pipeline for syncing the full Steam game catalog, store met
    * Writes latest state into `steam_app_details`, appends a row to `steam_app_details_history` **only when `content_hash` changes**, and resets `needs_detail_refresh = FALSE`.
    * Rolling freshness (`--refresh-stale-days 30 --details-limit 10000`) automatically keeps review counts, pricing, and discounts fresh across all 200k+ games on a 30-day cycle after the initial backfill.
 
-## BigQuery Tables (Auto-Created in `{GCP_PROJECT_ID}.{BQ_DATASET}`)
+## BigQuery Tables (Auto-Created in `{GCP_PROJECT_ID}.{BQ_DATASET}`; Staging Tables in `{GCP_PROJECT_ID}.{BQ_STAGING_DATASET}`)
 
 | Table | Partition / Cluster | Purpose |
 | :--- | :--- | :--- |
 | `steam_apps` | Clustered by `appid` | Master App ID registry with `first_seen_at`, `last_synced_at`, and `needs_detail_refresh`. |
-| `steam_apps_staging` | — | Ephemeral staging table (`WRITE_TRUNCATE` Parquet batch load). |
 | `steam_tags` | — | Tag ID → tag name lookup table. |
 | `steam_categories` | — | Store category ID → display name lookup table. |
 | `steam_app_details` | Clustered by `appid` | Latest full store metadata per app (descriptions, weighted tags, prices, release dates, review stats, pre-resolved cover/screenshot/trailer CDN URLs, `raw_json`). |
-| `steam_app_details_staging` | — | Ephemeral staging table for chunked detail flushes. |
 | `steam_app_details_history` | Partitioned by `DATE(snapshot_at)`, clustered by `appid` | Append-only change history for point-in-time ML features (only writes when `content_hash` changes). |
 | `steam_reviews` | Partitioned by `MONTH(timestamp_created)`, clustered by `appid, author_steamid, recommendationid` | Core review table (text, `voted_up`, `refunded`, `playtime_at_review`, timestamps). Only table updated on daily syncs. |
 | `steam_review_metrics` | Partitioned by `MONTH(timestamp_created)`, clustered by `appid, recommendationid` | Disposable query-time signals (`votes_up`, `votes_funny`, `weighted_vote_score`, `comment_count`, `primarily_steam_deck`, live `author_*` stats). Captured once on first insert; safe to `DROP` anytime (pass `--skip-metrics`). |

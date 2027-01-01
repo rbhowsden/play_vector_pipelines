@@ -597,12 +597,14 @@ def main(argv: list[str] | None = None) -> int:
         players_store = BigQueryPlayersStore(
             project_id=settings.gcp_project_id,
             dataset=settings.bq_dataset,
+            staging_dataset=settings.bq_staging_dataset,
             location=settings.bq_location,
         )
     if (not args.dry_run) and settings.gcp_project_id:
         app_store = BigQueryAppStore(
             project_id=settings.gcp_project_id,
             dataset=settings.bq_dataset,
+            staging_dataset=settings.bq_staging_dataset,
             location=settings.bq_location,
         )
 

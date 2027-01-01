@@ -228,11 +228,13 @@ class BigQueryAppStore:
         *,
         project_id: str,
         dataset: str,
+        staging_dataset: str = "steam_staging",
         location: str = "US",
         client: bigquery.Client | None = None,
     ) -> None:
         self._project_id = project_id
         self._dataset = dataset
+        self._staging_dataset = staging_dataset
         self._location = location
         self._client = client or bigquery.Client(project=project_id, location=location)
 
@@ -241,12 +243,16 @@ class BigQueryAppStore:
         return f"{self._project_id}.{self._dataset}"
 
     @property
+    def staging_dataset_id(self) -> str:
+        return f"{self._project_id}.{self._staging_dataset}"
+
+    @property
     def apps_table_id(self) -> str:
         return f"{self.dataset_id}.{APPS_TABLE_NAME}"
 
     @property
     def staging_table_id(self) -> str:
-        return f"{self.dataset_id}.{STAGING_TABLE_NAME}"
+        return f"{self.staging_dataset_id}.{STAGING_TABLE_NAME}"
 
     @property
     def runs_table_id(self) -> str:
@@ -257,6 +263,10 @@ class BigQueryAppStore:
         dataset_ref = bigquery.Dataset(self.dataset_id)
         dataset_ref.location = self._location
         self._client.create_dataset(dataset_ref, exists_ok=True)
+        if self.staging_dataset_id != self.dataset_id:
+            staging_dataset_ref = bigquery.Dataset(self.staging_dataset_id)
+            staging_dataset_ref.location = self._location
+            self._client.create_dataset(staging_dataset_ref, exists_ok=True)
 
         apps_table = bigquery.Table(self.apps_table_id, schema=_APPS_BQ_SCHEMA)
         apps_table.clustering_fields = ["appid"]

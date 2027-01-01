@@ -851,17 +851,23 @@ class BigQueryPlayersStore:
         *,
         project_id: str,
         dataset: str,
+        staging_dataset: str = "steam_staging",
         location: str = "US",
         client: bigquery.Client | None = None,
     ) -> None:
         self.project_id = project_id
         self.dataset = dataset
+        self.staging_dataset = staging_dataset
         self.location = location
         self._client = client or bigquery.Client(project=project_id)
 
     @property
     def dataset_id(self) -> str:
         return f"{self.project_id}.{self.dataset}"
+
+    @property
+    def staging_dataset_id(self) -> str:
+        return f"{self.project_id}.{self.staging_dataset}"
 
     @property
     def sync_state_table_id(self) -> str:
@@ -873,7 +879,7 @@ class BigQueryPlayersStore:
 
     @property
     def staging_table_id(self) -> str:
-        return f"{self.dataset_id}.{PLAYERS_STAGING_TABLE_NAME}"
+        return f"{self.staging_dataset_id}.{PLAYERS_STAGING_TABLE_NAME}"
 
     @property
     def history_table_id(self) -> str:
@@ -885,11 +891,11 @@ class BigQueryPlayersStore:
 
     @property
     def friends_staging_table_id(self) -> str:
-        return f"{self.dataset_id}.{PLAYER_FRIENDS_STAGING_TABLE_NAME}"
+        return f"{self.staging_dataset_id}.{PLAYER_FRIENDS_STAGING_TABLE_NAME}"
 
     @property
     def friends_state_staging_table_id(self) -> str:
-        return f"{self.dataset_id}.{PLAYER_FRIENDS_STATE_STAGING_TABLE_NAME}"
+        return f"{self.staging_dataset_id}.{PLAYER_FRIENDS_STATE_STAGING_TABLE_NAME}"
 
     @property
     def reviews_table_id(self) -> str:
@@ -900,6 +906,10 @@ class BigQueryPlayersStore:
         dataset_ref = bigquery.Dataset(self.dataset_id)
         dataset_ref.location = self.location
         self._client.create_dataset(dataset_ref, exists_ok=True)
+        if self.staging_dataset_id != self.dataset_id:
+            staging_dataset_ref = bigquery.Dataset(self.staging_dataset_id)
+            staging_dataset_ref.location = self.location
+            self._client.create_dataset(staging_dataset_ref, exists_ok=True)
 
         sync_state_table = bigquery.Table(
             self.sync_state_table_id,

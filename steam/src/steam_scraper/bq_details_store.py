@@ -460,17 +460,23 @@ class BigQueryDetailsStore:
         *,
         project_id: str,
         dataset: str,
+        staging_dataset: str = "steam_staging",
         location: str = "US",
         client: bigquery.Client | None = None,
     ) -> None:
         self._project_id = project_id
         self._dataset = dataset
+        self._staging_dataset = staging_dataset
         self._location = location
         self._client = client or bigquery.Client(project=project_id, location=location)
 
     @property
     def dataset_id(self) -> str:
         return f"{self._project_id}.{self._dataset}"
+
+    @property
+    def staging_dataset_id(self) -> str:
+        return f"{self._project_id}.{self._staging_dataset}"
 
     @property
     def apps_table_id(self) -> str:
@@ -490,7 +496,7 @@ class BigQueryDetailsStore:
 
     @property
     def details_staging_table_id(self) -> str:
-        return f"{self.dataset_id}.{DETAILS_STAGING_TABLE_NAME}"
+        return f"{self.staging_dataset_id}.{DETAILS_STAGING_TABLE_NAME}"
 
     @property
     def details_history_table_id(self) -> str:
@@ -501,6 +507,10 @@ class BigQueryDetailsStore:
         dataset_ref = bigquery.Dataset(self.dataset_id)
         dataset_ref.location = self._location
         self._client.create_dataset(dataset_ref, exists_ok=True)
+        if self.staging_dataset_id != self.dataset_id:
+            staging_dataset_ref = bigquery.Dataset(self.staging_dataset_id)
+            staging_dataset_ref.location = self._location
+            self._client.create_dataset(staging_dataset_ref, exists_ok=True)
 
         self._client.create_table(
             bigquery.Table(self.tags_table_id, schema=_TAGS_BQ_SCHEMA),
