@@ -192,7 +192,7 @@ def _ensure_tables(
             f"{ds_id}.reviews",
             REVIEWS_CORE_BQ_SCHEMA,
             time_partitioning=bigquery.TimePartitioning(type_=bigquery.TimePartitioningType.MONTH, field="month"),
-            clustering_fields=["appid", "author_steamid", "recommendationid"],
+            clustering_fields=["appid", "language"],
         )
         partitioned_tables.append(f"{ds_id}.reviews")
     if not skip_metrics:
