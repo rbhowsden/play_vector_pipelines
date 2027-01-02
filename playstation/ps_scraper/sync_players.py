@@ -122,7 +122,8 @@ def run_players_sync(
     flush_size: int = 10_000,
     max_calls: int | None = None,
     max_minutes: float | None = None,
-    interval: float = 0.5,
+    # userProfile/v1 enforces 300 req / 15 min (3.0s/call); 3.1s stays cleanly under the wall.
+    interval: float = 3.1,
     cooldown_seconds: float = 300.0,
     max_cooldown_probes: int = 12,
     candidate_ids: list[str] | None = None,
@@ -316,7 +317,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--flush-size", type=int, default=10_000)
     parser.add_argument("--max-calls", type=int, default=None)
     parser.add_argument("--max-minutes", type=float, default=None)
-    parser.add_argument("--interval", type=float, default=0.5)
+    parser.add_argument("--interval", type=float, default=3.1)
     parser.add_argument("--cooldown-seconds", type=float, default=300.0)
     parser.add_argument("--max-cooldown-probes", type=int, default=12)
     parser.add_argument("--account-ids", type=str, default=None)

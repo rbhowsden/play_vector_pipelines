@@ -58,8 +58,8 @@ python -m ps_scraper daily
 python -m ps_scraper products
 python -m ps_scraper products --include-addons
 
-# 6. Player pre-screening (100 accounts/call), played/owned games, & friend graph
-python -m ps_scraper players --interval 0.5
+# 6. Player pre-screening (100 accounts/call; userProfile/v1 limit is 300 req / 15 min)
+python -m ps_scraper players --interval 3.1
 python -m ps_scraper owned-games --mode sweep --only-public-presence --interval 0.5
 python -m ps_scraper friends --seed-from-friends --limit 1000
 
