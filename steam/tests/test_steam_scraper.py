@@ -25,6 +25,7 @@ from steam_scraper.sync_details import (
     RATINGS_BQ_SCHEMA,
     fetch_details_batch,
     parse_store_item,
+    strip_bbcode,
 )
 from steam_scraper.sync_friends import fetch_friend_list
 from steam_scraper.sync_owned_games import (
@@ -157,6 +158,7 @@ class TestAppListAndDetails(unittest.TestCase):
             "supported_languages": [{"elanguage": 0, "supported": True, "full_audio": True, "subtitles": True}],
         }
         rec1 = parse_store_item(sample)
+        self.assertEqual(strip_bbcode("[h2]Title[/h2]\r\n[b]Hi[/b] [img src='x'][/img]\r\n[*] One\r\n[*] Two"), "Title\nHi\n• One\n• Two")
         self.assertTrue(rec1["details"]["linux"])
         self.assertTrue(rec1["details"]["is_coming_soon"])
         self.assertTrue(rec1["details"]["vr_only"])

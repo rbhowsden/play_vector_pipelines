@@ -7,6 +7,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import sys
 import uuid
 from datetime import datetime, timezone
@@ -43,6 +44,7 @@ _DETAILS_CORE_FIELDS = [
     bigquery.SchemaField("store_url_slug", "STRING", mode="NULLABLE"),
     bigquery.SchemaField("parent_appid", "INT64", mode="NULLABLE"),
     bigquery.SchemaField("short_description", "STRING", mode="NULLABLE"),
+    bigquery.SchemaField("long_description", "STRING", mode="NULLABLE"),
     bigquery.SchemaField("full_description_bbcode", "STRING", mode="NULLABLE"),
     bigquery.SchemaField("release_date", "TIMESTAMP", mode="NULLABLE"),
     bigquery.SchemaField("original_steam_release_date", "TIMESTAMP", mode="NULLABLE"),
@@ -203,6 +205,24 @@ def _thumb_url(full_url: str) -> str:
     return full_url
 
 
+_BBCODE_MEDIA_RE = re.compile(r"\[(?:img|previewyoutube|video|dynamiclink)\b[^\]]*\].*?\[/(?:img|previewyoutube|video|dynamiclink)\]", re.IGNORECASE | re.DOTALL)
+_BBCODE_BULLET_RE = re.compile(r"\s*\[\*\]\s*")
+_BBCODE_TAG_RE = re.compile(r"\[/?(?:b|i|u|s|strike|h[1-6]|p|br|url|quote|code|noparse|spoiler|list|olist|table|tr|th|td|hr|color|size|left|center|right|expand|callout|img|previewyoutube|video|dynamiclink)\b[^\]]*\]", re.IGNORECASE)
+_MULTI_NEWLINE_RE = re.compile(r"\n{3,}")
+
+
+def strip_bbcode(text: str | None) -> str | None:
+    if not text:
+        return None
+    cleaned = text.replace("\r\n", "\n").replace("\r", "\n")
+    cleaned = _BBCODE_MEDIA_RE.sub("", cleaned)
+    cleaned = _BBCODE_BULLET_RE.sub("\n• ", cleaned)
+    cleaned = _BBCODE_TAG_RE.sub("", cleaned)
+    cleaned = "\n".join(line.strip() for line in cleaned.split("\n"))
+    cleaned = _MULTI_NEWLINE_RE.sub("\n\n", cleaned).strip()
+    return cleaned or None
+
+
 def _extract_creators(entries: list[dict] | None) -> tuple[list[str], list[int]]:
     names: list[str] = []
     clan_ids: list[int] = []
@@ -341,6 +361,7 @@ def parse_store_item(item: dict) -> dict[str, dict]:
         "store_url_slug": _str_or_none(item.get("store_url_slug")),
         "parent_appid": _int_or_none(related.get("parent_appid")),
         "short_description": _str_or_none(basic.get("short_description")),
+        "long_description": strip_bbcode(item.get("full_description_bbcode")),
         "full_description_bbcode": _str_or_none(item.get("full_description_bbcode")),
         "release_date": _pos_ts(release.get("steam_release_date")),
         "original_steam_release_date": _pos_ts(release.get("original_steam_release_date")),
