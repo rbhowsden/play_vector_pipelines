@@ -16,6 +16,7 @@ from psnawp_api import PSNAWP
 from psnawp_api.core.psnawp_exceptions import (
     PSNAWPServerError,
     PSNAWPTooManyRequestsError,
+    PSNAWPUnauthorizedError,
 )
 from pyrate_limiter.abstracts.rate import Rate
 
@@ -24,6 +25,7 @@ logger = logging.getLogger(__name__)
 _NPSSO_RE = re.compile(r"(npsso=)([^&\s;'\"`]+)", re.IGNORECASE)
 _BEARER_RE = re.compile(r"(Bearer\s+)([A-Za-z0-9._\-]+)", re.IGNORECASE)
 DEFAULT_TOKEN_CACHE = Path(__file__).resolve().parents[1] / ".psn_token.json"
+TOKEN_REFRESH_BUFFER_SECONDS = 120.0
 
 
 def _npsso_hash(npsso: str) -> str:
@@ -160,6 +162,25 @@ class PsnHttpClient:
             save_cached_token(self._token_cache_path, self._npsso, tok)
             self._last_saved_access_token = access
 
+    def _ensure_fresh_access_token(self, *, force: bool = False) -> bool:
+        """Refresh the PSN access token proactively before expiry (or forcefully after a 401)."""
+        tok = getattr(self._authenticator, "token_response", None)
+        if not isinstance(tok, dict) or not tok.get("refresh_token"):
+            return False
+        ref_exp = tok.get("refresh_token_expires_at")
+        if ref_exp is not None and float(ref_exp) <= time.time() + 60:
+            return False
+        acc_exp = tok.get("access_token_expires_at")
+        needs_refresh = force or (
+            acc_exp is not None and float(acc_exp) <= time.time() + TOKEN_REFRESH_BUFFER_SECONDS
+        )
+        if not needs_refresh:
+            return False
+        tok["access_token_expires_at"] = 0.0
+        self._authenticator.fetch_access_token_from_refresh()
+        self._persist_token_if_changed()
+        return True
+
     def __enter__(self) -> PsnHttpClient:
         return self
 
@@ -175,8 +196,11 @@ class PsnHttpClient:
         headers: dict[str, str] | None = None,
     ) -> Any:
         last_err: Exception | None = None
-        for attempt in range(self._max_retries + 1):
+        refreshed_on_401 = False
+        attempt = 0
+        while attempt <= self._max_retries:
             try:
+                self._ensure_fresh_access_token()
                 resp = self._authenticator.get(
                     url=url,
                     params=params,
@@ -185,6 +209,12 @@ class PsnHttpClient:
                 )
                 self._persist_token_if_changed()
                 return resp.json()
+            except PSNAWPUnauthorizedError:
+                if not refreshed_on_401 and self._ensure_fresh_access_token(force=True):
+                    refreshed_on_401 = True
+                    logger.info("Refreshed PSN access token after 401 on %s; retrying once.", url)
+                    continue
+                raise
             except (PSNAWPTooManyRequestsError, PSNAWPServerError, requests.RequestException) as exc:
                 last_err = exc
                 safe = redact_secrets(str(exc), self._npsso)
@@ -205,4 +235,5 @@ class PsnHttpClient:
                     delay,
                 )
                 self._sleep(delay)
+                attempt += 1
         raise PsnApiError(f"PSN API request failed: {redact_secrets(str(last_err), self._npsso)}")

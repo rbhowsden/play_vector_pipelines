@@ -11,7 +11,11 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 import pyarrow.parquet as pq
-from psnawp_api.core.psnawp_exceptions import PSNAWPForbiddenError, PSNAWPTooManyRequestsError
+from psnawp_api.core.psnawp_exceptions import (
+    PSNAWPForbiddenError,
+    PSNAWPTooManyRequestsError,
+    PSNAWPUnauthorizedError,
+)
 
 from ps_scraper.bq import (
     bucket_filter,
@@ -129,6 +133,47 @@ class TestHttpAndBqGuardrails(unittest.TestCase):
             # Expired refresh token is ignored.
             save_cached_token(cache, "NPSSO_A", {**tok, "refresh_token_expires_at": time.time() - 10})
             self.assertIsNone(load_cached_token(cache, "NPSSO_A"))
+
+    def test_proactive_and_401_token_refresh(self) -> None:
+        now = time.time()
+        auth = MagicMock()
+        auth.token_response = {
+            "access_token": "old_acc",
+            "refresh_token": "ref_1",
+            "access_token_expires_at": now + 30.0,  # within 120s buffer
+            "refresh_token_expires_at": now + 86400.0,
+        }
+
+        def _do_refresh() -> None:
+            auth.token_response = {
+                "access_token": "new_acc",
+                "refresh_token": "ref_1",
+                "access_token_expires_at": now + 3600.0,
+                "refresh_token_expires_at": now + 86400.0,
+            }
+
+        auth.fetch_access_token_from_refresh.side_effect = _do_refresh
+        ok_resp = MagicMock()
+        ok_resp.json.return_value = {"ok": True}
+        auth.get.return_value = ok_resp
+        http = PsnHttpClient("NPSSO", max_retries=0, authenticator=auth)
+        self.assertEqual(http.get_json("https://m.np.playstation.com/test"), {"ok": True})
+        self.assertEqual(auth.fetch_access_token_from_refresh.call_count, 1)
+        self.assertEqual(auth.token_response["access_token"], "new_acc")
+
+        # Reactive single refresh on 401 Expired token even when access_token_expires_at is still future.
+        auth.fetch_access_token_from_refresh.reset_mock()
+        auth.get.side_effect = [PSNAWPUnauthorizedError("Expired token"), ok_resp]
+        self.assertEqual(http.get_json("https://m.np.playstation.com/test"), {"ok": True})
+        self.assertEqual(auth.fetch_access_token_from_refresh.call_count, 1)
+        self.assertEqual(auth.get.call_count, 3)
+
+        # Second consecutive 401 raises without looping.
+        auth.fetch_access_token_from_refresh.reset_mock()
+        auth.get.side_effect = [PSNAWPUnauthorizedError("Expired token"), PSNAWPUnauthorizedError("Expired token")]
+        with self.assertRaises(PSNAWPUnauthorizedError):
+            http.get_json("https://m.np.playstation.com/test")
+        self.assertEqual(auth.fetch_access_token_from_refresh.call_count, 1)
 
     def test_partition_expiration_guard_list_inference_and_record_run(self) -> None:
         mock_bq = MagicMock()
