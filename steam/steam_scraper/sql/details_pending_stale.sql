@@ -7,8 +7,8 @@ WHERE A.needs_detail_refresh = TRUE
    OR (
        ABS(MOD(FARM_FINGERPRINT(CAST(A.appid AS STRING)), @stale_days))
          = MOD(UNIX_DATE(CURRENT_DATE()), @stale_days)
-       AND D.updated_at < TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL (@stale_days - 1) DAY)
+       AND DATE(D.updated_at) < CURRENT_DATE()
    )
-   OR D.updated_at < TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL (@stale_days + 1) DAY)
+   OR D.updated_at < TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL @stale_days DAY)
 ORDER BY A.needs_detail_refresh DESC, D.updated_at ASC NULLS FIRST, A.appid ASC
 {limit_clause}
