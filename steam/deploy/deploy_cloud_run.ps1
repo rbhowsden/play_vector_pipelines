@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Deploys the Steam daily catalog pipeline as a GCP Cloud Run Job triggered daily by Cloud Scheduler.
 
@@ -8,7 +8,7 @@
       2. Creates a dedicated least-privilege service account for the job and scheduler.
       3. Creates/updates the `steam-api-key` secret in Secret Manager from your local `.env`.
       4. Builds & deploys the `steam-daily-sync` Cloud Run Job from the Dockerfile (no local Docker needed).
-      5. Creates/updates a daily Cloud Scheduler job (default: 04:00 America/Los_Angeles).
+      5. Creates/updates a daily Cloud Scheduler job (default: 10:30 America/Los_Angeles — 30 min after Steam's 10:00 AM PT sale flips).
 
 .EXAMPLE
     .\deploy\deploy_cloud_run.ps1 -ProjectId play-vector -Region us-central1
@@ -23,11 +23,11 @@ param(
     [string]$BqLocation = "US",
     [string]$JobName = "steam-daily-sync",
     [string]$SchedulerName = "steam-daily-sync-trigger",
-    [string]$Schedule = "0 4 * * *",
+    [string]$Schedule = "30 10 * * *",
     [string]$TimeZone = "America/Los_Angeles",
     [string]$SecretName = "steam-api-key",
     [string]$ServiceAccountName = "steam-catalog-job",
-    [int]$DetailsLimit = 10000,
+    [int]$DetailsLimit = 0,
     [int]$RefreshStaleDays = 7
 )
 
@@ -113,6 +113,12 @@ gcloud secrets add-iam-policy-binding $SecretName `
     --project $ProjectId `
     --quiet | Out-Null
 
+$JobArgs = if ($DetailsLimit -gt 0) {
+    "daily,--details-limit,$DetailsLimit,--refresh-stale-days,$RefreshStaleDays"
+} else {
+    "daily,--refresh-stale-days,$RefreshStaleDays"
+}
+
 Write-Host "==> 4/5 Building & deploying Cloud Run Job '$JobName'..." -ForegroundColor Cyan
 Push-Location $RepoRoot
 try {
@@ -123,11 +129,11 @@ try {
         --service-account $ServiceAccountEmail `
         --memory 1Gi `
         --cpu 1 `
-        --task-timeout 3600s `
+        --task-timeout 7200s `
         --max-retries 1 `
         --set-env-vars="GCP_PROJECT_ID=$ProjectId,BQ_DATASET=$BqDataset,BQ_STAGING_DATASET=$BqStagingDataset,BQ_LOCATION=$BqLocation,STEAM_REQUEST_INTERVAL_SECONDS=1.0,STEAM_DETAILS_BATCH_SIZE=100,STEAM_DETAILS_FLUSH_SIZE=2500" `
         --set-secrets="STEAM_API_KEY=$SecretName`:latest" `
-        --args="daily,--details-limit,$DetailsLimit,--refresh-stale-days,$RefreshStaleDays" `
+        --args=$JobArgs `
         --quiet
     if ($LASTEXITCODE -ne 0) {
         throw "gcloud run jobs deploy failed with exit code $LASTEXITCODE"

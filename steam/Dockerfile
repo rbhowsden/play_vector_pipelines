@@ -15,4 +15,4 @@ RUN useradd --create-home --shell /bin/bash appuser
 USER appuser
 
 ENTRYPOINT ["python", "-m", "steam_scraper"]
-CMD ["daily", "--details-limit", "10000", "--refresh-stale-days", "7"]
+CMD ["daily", "--refresh-stale-days", "7"]
