@@ -160,8 +160,8 @@ def observations_to_rows(observations: list[tuple[dict, datetime]]) -> tuple[lis
     return snap_rows, log_rows
 
 
-def _ensure_tables(bq: bigquery.Client, ds_id: str) -> None:
-    ensure_player_sync_state(bq, ds_id)
+def _ensure_tables(bq: bigquery.Client, ds_id: str, location: str = "US") -> None:
+    ensure_player_sync_state(bq, ds_id, location)
     ensure_table(
         bq,
         f"{ds_id}.player_games_snapshots",
@@ -185,6 +185,8 @@ def run_owned_games_sync(
     bucket_min: int = 0,
     bucket_max: int = 4,
     refresh_stale_days: int = 14,
+    only_public_presence: bool = False,
+    skip_locked_private: bool = True,
     limit: int = 100_000,
     max_pages: int | None = 1,
     flush_players: int = 250,
@@ -213,7 +215,7 @@ def run_owned_games_sync(
     bq = bigquery.Client(project=project, location=location)
     ensure_datasets(bq, project, dataset, staging, location)
     ensure_pipeline_runs(bq, ds_id)
-    _ensure_tables(bq, ds_id)
+    _ensure_tables(bq, ds_id, location)
 
     run_id = uuid.uuid4().hex[:12]
     started_at = datetime.now(timezone.utc)
@@ -291,8 +293,14 @@ def run_owned_games_sync(
                             bigquery.ScalarQueryParameter("stale_days", "INT64", refresh_stale_days),
                             bigquery.ScalarQueryParameter("limit", "INT64", w_limit),
                         ]
+                        if only_public_presence:
+                            presence_clause = "\n  AND presence_public = TRUE"
+                        elif skip_locked_private:
+                            presence_clause = "\n  AND NOT (presence_public = FALSE AND is_plus = TRUE)"
+                        else:
+                            presence_clause = ""
                         rows = bq.query(
-                            load_sql("owned_games_panel_candidates.sql", state_tbl=state_tbl),
+                            load_sql("owned_games_panel_candidates.sql", state_tbl=state_tbl, presence_clause=presence_clause),
                             job_config=bigquery.QueryJobConfig(query_parameters=params),
                             location=location,
                         ).result()
@@ -303,17 +311,26 @@ def run_owned_games_sync(
                             "owned_games_synced_at IS NULL",
                             "NOT (account_id_bucket BETWEEN @ex_min AND @ex_max)",
                         ]
+                        if only_public_presence:
+                            clauses.append("presence_public = TRUE")
+                        elif skip_locked_private:
+                            clauses.append("NOT (presence_public = FALSE AND is_plus = TRUE)")
                         params = [
                             bigquery.ScalarQueryParameter("ex_min", "INT64", bucket_min),
                             bigquery.ScalarQueryParameter("ex_max", "INT64", bucket_max),
                             bigquery.ScalarQueryParameter("limit", "INT64", w_limit),
                         ]
+                        order_sql = (
+                            "CASE WHEN presence_public = TRUE THEN 0 WHEN presence_public IS NULL THEN 1 ELSE 2 END ASC, "
+                            "CASE WHEN primary_platform = 'PS5' THEN 0 WHEN primary_platform = 'PS4' THEN 1 ELSE 2 END ASC, "
+                            "last_online_at DESC NULLS LAST, account_id_bucket ASC, account_id ASC"
+                        )
                         rows = bq.query(
                             load_sql(
                                 "account_candidates.sql",
                                 state_tbl=state_tbl,
                                 where_clause=" AND ".join(clauses),
-                                order_sql="account_id_bucket ASC, first_seen_at ASC, account_id ASC",
+                                order_sql=order_sql,
                             ),
                             job_config=bigquery.QueryJobConfig(query_parameters=params),
                             location=location,
@@ -394,6 +411,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--bucket-min", type=int, default=0)
     parser.add_argument("--bucket-max", type=int, default=4)
     parser.add_argument("--refresh-stale-days", type=int, default=14)
+    parser.add_argument("--only-public-presence", action="store_true", help="Only fetch accounts with presence_public = TRUE.")
+    parser.add_argument("--include-locked-private", action="store_true", help="Include presence_public=FALSE & is_plus=TRUE accounts (~89%% 403).")
     parser.add_argument("--limit", "--max-players", dest="limit", type=int, default=100_000)
     parser.add_argument("--max-pages", type=int, default=1, help="Max 200-title pages per player (default: 1; 0 for unlimited).")
     parser.add_argument("--flush-players", type=int, default=250)
@@ -415,6 +434,8 @@ def main(argv: list[str] | None = None) -> int:
         bucket_min=args.bucket_min,
         bucket_max=args.bucket_max,
         refresh_stale_days=args.refresh_stale_days,
+        only_public_presence=args.only_public_presence,
+        skip_locked_private=not args.include_locked_private,
         limit=args.limit,
         max_pages=args.max_pages if args.max_pages > 0 else None,
         flush_players=args.flush_players,

@@ -52,6 +52,7 @@ from ps_scraper.sync_owned_games import (
     observations_to_rows,
     parse_iso_duration_seconds,
 )
+from ps_scraper.sync_players import PLAYERS_STAGING_BQ_SCHEMA, fetch_players_batch
 from ps_scraper.sync_products import (
     PRODUCTS_STAGING_BQ_SCHEMA,
     fetch_concept_products,
@@ -465,6 +466,48 @@ class TestFriendsAndOwnedGames(unittest.TestCase):
         self.assertEqual(snap_rows[0]["play_duration_seconds"], 109_248)
         self.assertEqual(snap_rows[0]["service"], "none_purchased")
         self.assertEqual(_roundtrip(log, OWNED_GAMES_SYNC_LOG_BQ_SCHEMA).num_rows, 3)
+
+    def test_players_batch_positional_alignment_platform_norm_and_parquet(self) -> None:
+        http = MagicMock()
+        http.get_json.side_effect = [
+            {
+                "profiles": [
+                    {
+                        "onlineId": "FuGaShi09", "aboutMe": " hi ", "isPlus": True, "isOfficiallyVerified": False,
+                        "languages": ["nl-NL", "en-US"],
+                        "avatars": [{"size": "s", "url": "http://s"}, {"size": "xl", "url": "http://xl"}],
+                    },
+                    {"onlineId": "Ouragan65", "aboutMe": "", "isPlus": False, "languages": ["fr-FR"], "avatars": []},
+                    {"onlineId": "PrivateUser", "aboutMe": "", "isPlus": True, "languages": ["en-US"], "avatars": []},
+                ]
+            },
+            {
+                "basicPresences": [
+                    {
+                        "accountId": "101", "availability": "availableToPlay",
+                        "primaryPlatformInfo": {"onlineStatus": "online", "platform": "PS5", "lastOnlineDate": "2027-01-02T00:56:28.393Z"},
+                    },
+                    {
+                        "accountId": "102", "availability": "unavailable", "lastAvailableDate": "2023-03-03T19:02:16.384Z",
+                        "primaryPlatformInfo": {"onlineStatus": "offline", "platform": "ps4", "lastOnlineDate": "2023-03-03T19:02:16.384Z"},
+                    },
+                    {},
+                ]
+            },
+        ]
+        rows = fetch_players_batch(http, ["101", "102", "103"])
+        self.assertEqual(len(rows), 3)
+        self.assertEqual((rows[0]["online_id"], rows[0]["primary_platform"], rows[0]["avatar_url"], rows[0]["presence_public"]), ("FuGaShi09", "PS5", "http://xl", True))
+        self.assertEqual((rows[1]["primary_platform"], rows[1]["presence_public"], rows[1]["is_plus"]), ("PS4", True, False))
+        self.assertEqual((rows[2]["online_id"], rows[2]["presence_public"], rows[2]["primary_platform"], rows[2]["last_online_at"]), ("PrivateUser", False, None, None))
+
+        restored = _roundtrip([{**r, "synced_at": NOW} for r in rows], PLAYERS_STAGING_BQ_SCHEMA).to_pylist()
+        self.assertEqual([r["account_id"] for r in restored], ["101", "102", "103"])
+
+        # Mismatched batch lengths must fail loudly rather than misaligning accounts.
+        http.get_json.side_effect = [{"profiles": [{}]}, {"basicPresences": [{}, {}]}]
+        with self.assertRaises(PsnApiError):
+            fetch_players_batch(http, ["101", "102"])
 
 
 if __name__ == "__main__":

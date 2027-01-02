@@ -40,9 +40,14 @@ PLAYER_SYNC_STATE_BQ_SCHEMA = [
     bigquery.SchemaField("online_id", "STRING", mode="NULLABLE"),
     bigquery.SchemaField("first_source", "STRING", mode="REQUIRED"),
     bigquery.SchemaField("sources", "STRING", mode="REPEATED"),
+    bigquery.SchemaField("is_plus", "BOOL", mode="NULLABLE"),
+    bigquery.SchemaField("presence_public", "BOOL", mode="NULLABLE"),
+    bigquery.SchemaField("primary_platform", "STRING", mode="NULLABLE"),
+    bigquery.SchemaField("last_online_at", "TIMESTAMP", mode="NULLABLE"),
     bigquery.SchemaField("friends_public", "BOOL", mode="NULLABLE"),
     bigquery.SchemaField("owned_games_public", "BOOL", mode="NULLABLE"),
     bigquery.SchemaField("last_played_at", "TIMESTAMP", mode="NULLABLE"),
+    bigquery.SchemaField("profile_synced_at", "TIMESTAMP", mode="NULLABLE"),
     bigquery.SchemaField("friends_synced_at", "TIMESTAMP", mode="NULLABLE"),
     bigquery.SchemaField("owned_games_synced_at", "TIMESTAMP", mode="NULLABLE"),
     bigquery.SchemaField("first_seen_at", "TIMESTAMP", mode="REQUIRED"),
@@ -217,13 +222,25 @@ def safe_record_failed_run(bq: bigquery.Client, dataset_id: str, **kwargs) -> No
         logger.warning("Could not write FAILED run row to BigQuery: %s", redact_secrets(str(exc), kwargs.get("secret")))
 
 
-def ensure_player_sync_state(bq: bigquery.Client, dataset_id: str) -> None:
+def ensure_player_sync_state(bq: bigquery.Client, dataset_id: str, location: str = "US") -> None:
+    table_id = f"{dataset_id}.player_sync_state"
     ensure_table(
         bq,
-        f"{dataset_id}.player_sync_state",
+        table_id,
         PLAYER_SYNC_STATE_BQ_SCHEMA,
         clustering_fields=["account_id_bucket", "account_id"],
     )
+    bq.query(
+        f"""
+        ALTER TABLE `{table_id}`
+            ADD COLUMN IF NOT EXISTS is_plus BOOL,
+            ADD COLUMN IF NOT EXISTS presence_public BOOL,
+            ADD COLUMN IF NOT EXISTS primary_platform STRING,
+            ADD COLUMN IF NOT EXISTS last_online_at TIMESTAMP,
+            ADD COLUMN IF NOT EXISTS profile_synced_at TIMESTAMP
+        """,
+        location=location,
+    ).result()
 
 
 def compute_account_bucket(account_id: str) -> int:

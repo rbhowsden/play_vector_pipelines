@@ -30,7 +30,8 @@ Daily-cadence pipeline for syncing the PlayStation Store concept catalog, game m
 | `ratings_history` | Partitioned by `DATE(snapshot_at)`, clustered by `concept_id` | Append-only star rating history (writes only when `ratings_hash` changes). |
 | `products` | Clustered by `concept_id, product_id` | Child editions, bundles, and add-ons per concept. |
 | `products_history` | Partitioned by `DATE(snapshot_at)`, clustered by `concept_id, product_id` | Append-only product change history (writes only when `content_hash` changes). |
-| `player_sync_state` | Clustered by `account_id_bucket, account_id` (100 buckets, `0..99`) | Player crawl state, seed sources, and privacy flags (`friends_public`, `owned_games_public`). |
+| `player_sync_state` | Clustered by `account_id_bucket, account_id` (100 buckets, `0..99`) | Player crawl state, seed sources, presence/platform pre-screening (`presence_public`, `primary_platform`, `is_plus`, `last_online_at`), and privacy flags. |
+| `players` | Clustered by `account_id_bucket, account_id` | Latest batched profile & presence state (`online_id`, `is_plus`, `languages`, `presence_public`, `primary_platform`, `last_online_at`). |
 | `player_friends` | Range-partitioned by `account_id_bucket` (`0..100`, interval 10), clustered by `account_id, friend_account_id` | Directed player friend-list graph edges. |
 | `player_games_snapshots` | Partitioned by `DATE(dt)`, clustered by `account_id, concept_id, title_id` | Append-only PS4/PS5 game playtime snapshots (`play_count`, `play_duration_seconds`, `service`, `first_played_at`, `last_played_at`). |
 | `player_games_sync_log` | Partitioned by `DATE(dt)`, clustered by `account_id` | Per-sync player game-history visibility, game count, and most recent activity. |
@@ -57,11 +58,10 @@ python -m ps_scraper daily
 python -m ps_scraper products
 python -m ps_scraper products --include-addons
 
-# 6. Player friend graph & played/owned games
-python -m ps_scraper friends --seed-search "gaming,ps5" --seed-search-limit 50 --limit 100
+# 6. Player pre-screening (100 accounts/call), played/owned games, & friend graph
+python -m ps_scraper players --interval 0.5
+python -m ps_scraper owned-games --mode sweep --only-public-presence --interval 0.5
 python -m ps_scraper friends --seed-from-friends --limit 1000
-python -m ps_scraper owned-games --mode panel --limit 500
-python -m ps_scraper owned-games --mode both --interval 3.0
 
 # Run unit tests
 python -m unittest discover -s tests -v

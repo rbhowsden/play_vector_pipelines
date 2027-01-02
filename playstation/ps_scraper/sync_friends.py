@@ -167,7 +167,7 @@ def run_friends_sync(
     bq = bigquery.Client(project=project, location=location)
     ensure_datasets(bq, project, dataset, staging, location)
     ensure_pipeline_runs(bq, ds_id)
-    ensure_player_sync_state(bq, ds_id)
+    ensure_player_sync_state(bq, ds_id, location)
     ensure_table(
         bq,
         friends_tbl,

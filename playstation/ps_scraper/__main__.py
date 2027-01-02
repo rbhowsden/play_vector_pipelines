@@ -10,6 +10,7 @@ COMMANDS: dict[str, tuple[str, str]] = {
     "details": ("ps_scraper.sync_details", "Batched concept details, media, pricing, subscriptions, and ratings sync"),
     "products": ("ps_scraper.sync_products", "Child products (editions/bundles/DLCs) sync + history"),
     "daily": ("ps_scraper.daily_pipeline", "Daily catalog pipeline (concepts + details)"),
+    "players": ("ps_scraper.sync_players", "Batched player profiles + basicPresences sync (100/call)"),
     "friends": ("ps_scraper.sync_friends", "Player friend-list graph crawler & player_sync_state seeding"),
     "owned-games": ("ps_scraper.sync_owned_games", "Player played/owned-games panel + sweep snapshots"),
 }
