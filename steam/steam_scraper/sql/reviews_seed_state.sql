@@ -1,18 +1,27 @@
 MERGE `{state_tbl}` AS T
 USING (
+    WITH recent_velocity AS (
+        SELECT
+            appid,
+            COUNT(*) AS reviews_30d
+        FROM `{reviews_tbl}`
+        WHERE month >= DATE_TRUNC(DATE_SUB(CURRENT_DATE(), INTERVAL 30 DAY), MONTH)
+          AND timestamp_created >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 30 DAY)
+        GROUP BY appid
+    )
     SELECT
         D.appid,
         IFNULL(R.review_count, 0) AS catalog_review_count,
         CASE
-            WHEN IFNULL(R.review_count, 0) >= 10000
-                 OR (D.release_date IS NOT NULL AND D.release_date >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 90 DAY))
-            THEN 'HOT'
-            WHEN IFNULL(R.review_count, 0) >= 1000 THEN 'WARM'
+            WHEN IFNULL(V.reviews_30d, 0) >= 600 THEN 'HOT'
+            WHEN IFNULL(V.reviews_30d, 0) >= 200 THEN 'WARM'
             ELSE 'COLD'
         END AS tier
     FROM `{details_tbl}` AS D
     LEFT JOIN `{ratings_tbl}` AS R
       ON R.appid = D.appid
+    LEFT JOIN recent_velocity AS V
+      ON V.appid = D.appid
     WHERE IFNULL(R.review_count, 0) > 0
        OR D.is_coming_soon = FALSE
 ) AS S

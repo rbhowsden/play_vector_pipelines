@@ -280,6 +280,7 @@ def run_reviews_sync(
             load_sql(
                 "reviews_seed_state.sql",
                 state_tbl=state_tbl,
+                reviews_tbl=reviews_tbl,
                 details_tbl=f"{ds_id}.app_details",
                 ratings_tbl=f"{ds_id}.app_ratings",
             ),
