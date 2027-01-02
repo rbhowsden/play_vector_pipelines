@@ -214,8 +214,11 @@ class TestReviews(unittest.TestCase):
         stamped = stamp_review_rows(revs, NOW)
         core = _roundtrip(stamped, REVIEWS_CORE_BQ_SCHEMA)
         metrics = _roundtrip(stamped, REVIEW_METRICS_BQ_SCHEMA)
-        self.assertEqual(core.to_pylist()[0]["timestamp_created"], NOW)
-        self.assertNotIn("votes_up", core.column_names)
+        core_row = core.to_pylist()[0]
+        self.assertEqual(core_row["month"], date(2026, 12, 1))
+        self.assertEqual(core_row["timestamp_created"], NOW)
+        for dropped in ("timestamp_updated_unix", "first_scraped_at", "updated_at", "votes_up"):
+            self.assertNotIn(dropped, core.column_names)
         self.assertIn("votes_up", metrics.column_names)
 
 

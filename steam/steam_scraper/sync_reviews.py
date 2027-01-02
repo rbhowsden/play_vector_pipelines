@@ -9,7 +9,7 @@ import os
 import sys
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 from google.cloud import bigquery
@@ -36,6 +36,7 @@ PURCHASE_TYPE_ALL = 1
 MIN_STEAM_TS = 1_063_324_800  # Sept 2003 (Steam launch); clamp corrupt/zero timestamps
 
 REVIEWS_CORE_BQ_SCHEMA = [
+    bigquery.SchemaField("month", "DATE", mode="REQUIRED"),
     bigquery.SchemaField("recommendationid", "STRING", mode="REQUIRED"),
     bigquery.SchemaField("appid", "INT64", mode="REQUIRED"),
     bigquery.SchemaField("author_steamid", "STRING", mode="REQUIRED"),
@@ -44,14 +45,11 @@ REVIEWS_CORE_BQ_SCHEMA = [
     bigquery.SchemaField("voted_up", "BOOL", mode="REQUIRED"),
     bigquery.SchemaField("timestamp_created", "TIMESTAMP", mode="REQUIRED"),
     bigquery.SchemaField("timestamp_updated", "TIMESTAMP", mode="REQUIRED"),
-    bigquery.SchemaField("timestamp_updated_unix", "INT64", mode="REQUIRED"),
     bigquery.SchemaField("playtime_at_review", "INT64", mode="NULLABLE"),
     bigquery.SchemaField("steam_purchase", "BOOL", mode="REQUIRED"),
     bigquery.SchemaField("received_for_free", "BOOL", mode="REQUIRED"),
     bigquery.SchemaField("written_during_early_access", "BOOL", mode="REQUIRED"),
     bigquery.SchemaField("refunded", "BOOL", mode="REQUIRED"),
-    bigquery.SchemaField("first_scraped_at", "TIMESTAMP", mode="REQUIRED"),
-    bigquery.SchemaField("updated_at", "TIMESTAMP", mode="REQUIRED"),
 ]
 
 REVIEW_METRICS_BQ_SCHEMA = [
@@ -155,40 +153,48 @@ def _safe_ts(unix_ts: int, fallback: datetime) -> datetime:
 
 
 def stamp_review_rows(records: list[dict], scraped_at: datetime) -> list[dict]:
-    """Attach UTC timestamps so a single row dict feeds both core and metrics schemas."""
-    return [
-        {
-            **r,
-            "timestamp_created": _safe_ts(r["timestamp_created_unix"], scraped_at),
-            "timestamp_updated": _safe_ts(r["timestamp_updated_unix"], scraped_at),
-            "author_last_played": (
-                datetime.fromtimestamp(r["author_last_played_unix"], tz=timezone.utc)
-                if r["author_last_played_unix"] and r["author_last_played_unix"] >= MIN_STEAM_TS
-                else None
-            ),
-            "first_scraped_at": scraped_at,
-            "scraped_at": scraped_at,
-            "updated_at": scraped_at,
-        }
-        for r in records
-    ]
+    """Attach UTC timestamps and explicit month partition key for core and metrics schemas."""
+    rows = []
+    for r in records:
+        ts_updated = _safe_ts(r["timestamp_updated_unix"], scraped_at)
+        rows.append(
+            {
+                **r,
+                "month": date(ts_updated.year, ts_updated.month, 1),
+                "timestamp_created": _safe_ts(r["timestamp_created_unix"], scraped_at),
+                "timestamp_updated": ts_updated,
+                "author_last_played": (
+                    datetime.fromtimestamp(r["author_last_played_unix"], tz=timezone.utc)
+                    if r["author_last_played_unix"] and r["author_last_played_unix"] >= MIN_STEAM_TS
+                    else None
+                ),
+                "scraped_at": scraped_at,
+            }
+        )
+    return rows
 
 
-def _ensure_tables(bq: bigquery.Client, ds_id: str, *, skip_metrics: bool) -> None:
-    ensure_table(
-        bq,
-        f"{ds_id}.reviews",
-        REVIEWS_CORE_BQ_SCHEMA,
-        time_partitioning=bigquery.TimePartitioning(type_=bigquery.TimePartitioningType.YEAR, field="timestamp_created"),
-        clustering_fields=["appid", "author_steamid", "recommendationid"],
-    )
-    ensure_table(
-        bq,
-        f"{ds_id}.reviews_edits",
-        REVIEWS_CORE_BQ_SCHEMA,
-        time_partitioning=bigquery.TimePartitioning(type_=bigquery.TimePartitioningType.YEAR, field="timestamp_updated"),
-        clustering_fields=["appid", "recommendationid", "timestamp_updated"],
-    )
+def _ensure_tables(
+    bq: bigquery.Client,
+    ds_id: str,
+    staging_id: str,
+    *,
+    skip_metrics: bool,
+    staging_backfill: bool,
+) -> None:
+    partitioned_tables: list[str] = []
+    if staging_backfill:
+        # TEMPORARY: unpartitioned WRITE_APPEND landing table for DLC backfill before MONTH rebuild.
+        ensure_table(bq, f"{staging_id}.reviews_backfill_staging", REVIEWS_CORE_BQ_SCHEMA)
+    else:
+        ensure_table(
+            bq,
+            f"{ds_id}.reviews",
+            REVIEWS_CORE_BQ_SCHEMA,
+            time_partitioning=bigquery.TimePartitioning(type_=bigquery.TimePartitioningType.MONTH, field="month"),
+            clustering_fields=["appid", "author_steamid", "recommendationid"],
+        )
+        partitioned_tables.append(f"{ds_id}.reviews")
     if not skip_metrics:
         ensure_table(
             bq,
@@ -197,12 +203,11 @@ def _ensure_tables(bq: bigquery.Client, ds_id: str, *, skip_metrics: bool) -> No
             time_partitioning=bigquery.TimePartitioning(type_=bigquery.TimePartitioningType.YEAR, field="timestamp_created"),
             clustering_fields=["appid", "recommendationid"],
         )
+        partitioned_tables.append(f"{ds_id}.review_metrics")
     ensure_table(bq, f"{ds_id}.review_sync_state", REVIEW_STATE_BQ_SCHEMA, clustering_fields=["appid"])
 
-    tables = [f"{ds_id}.reviews", f"{ds_id}.reviews_edits"]
-    if not skip_metrics:
-        tables.append(f"{ds_id}.review_metrics")
-    check_no_partition_expiration(bq, tables)
+    if partitioned_tables:
+        check_no_partition_expiration(bq, partitioned_tables)
 
 
 def _row_to_state(r) -> dict:
@@ -247,6 +252,7 @@ def run_reviews_sync(
     explicit_appids: list[int] | None = None,
     skip_state_seed: bool = False,
     skip_metrics: bool = False,
+    staging_backfill: bool = False,  # TEMPORARY: remove after DLC backfill + reviews rebuild
     env_file: Path | str | None = None,
     clock_fn=time.monotonic,
 ) -> dict[str, int | bool]:
@@ -257,16 +263,17 @@ def run_reviews_sync(
     max_seconds = max_minutes * 60.0 if max_minutes is not None else None
 
     ds_id = f"{project}.{dataset}"
+    staging_id = f"{project}.{staging}"
     reviews_tbl = f"{ds_id}.reviews"
-    edits_tbl = f"{ds_id}.reviews_edits"
+    target_tbl = f"{staging_id}.reviews_backfill_staging" if staging_backfill else reviews_tbl
     metrics_tbl = f"{ds_id}.review_metrics"
     state_tbl = f"{ds_id}.review_sync_state"
-    state_stg = f"{project}.{staging}.review_sync_state_staging"
+    state_stg = f"{staging_id}.review_sync_state_staging"
 
     bq = bigquery.Client(project=project, location=location)
     ensure_datasets(bq, project, dataset, staging, location)
     ensure_pipeline_runs(bq, ds_id)
-    _ensure_tables(bq, ds_id, skip_metrics=skip_metrics)
+    _ensure_tables(bq, ds_id, staging_id, skip_metrics=skip_metrics, staging_backfill=staging_backfill)
 
     if not skip_state_seed and explicit_appids is None:
         bq.query(
@@ -315,21 +322,20 @@ def run_reviews_sync(
             return
         now_ts = datetime.now(timezone.utc)
         uniq_new = dedupe_reviews(new_revs)
-        if uniq_new:
-            stamped = stamp_review_rows(uniq_new, now_ts)
-            before = int(bq.get_table(reviews_tbl).num_rows or 0)
-            load_rows_parquet(bq, reviews_tbl, stamped, REVIEWS_CORE_BQ_SCHEMA, write_disposition="WRITE_APPEND", location=location)
-            if not skip_metrics:
-                load_rows_parquet(bq, metrics_tbl, stamped, REVIEW_METRICS_BQ_SCHEMA, write_disposition="WRITE_APPEND", location=location)
-                metrics_ins += len(uniq_new)
-            after = int(bq.get_table(reviews_tbl).num_rows or 0)
-            if (after - before) != len(uniq_new):
-                raise RuntimeError(f"reviews row delta mismatch: expected +{len(uniq_new)}, got +{after - before}")
-            inserted += len(uniq_new)
-
         uniq_edits = dedupe_reviews(edit_revs)
-        if uniq_edits:
-            load_rows_parquet(bq, edits_tbl, stamp_review_rows(uniq_edits, now_ts), REVIEWS_CORE_BQ_SCHEMA, write_disposition="WRITE_APPEND", location=location)
+        uniq_all = dedupe_reviews([*uniq_new, *uniq_edits])
+        if uniq_all:
+            stamped = stamp_review_rows(uniq_all, now_ts)
+            before = int(bq.get_table(target_tbl).num_rows or 0)
+            load_rows_parquet(bq, target_tbl, stamped, REVIEWS_CORE_BQ_SCHEMA, write_disposition="WRITE_APPEND", location=location)
+            after = int(bq.get_table(target_tbl).num_rows or 0)
+            if (after - before) != len(uniq_all):
+                raise RuntimeError(f"{target_tbl} row delta mismatch: expected +{len(uniq_all)}, got +{after - before}")
+            if not skip_metrics and uniq_new:
+                stamped_new = stamped if not uniq_edits else stamp_review_rows(uniq_new, now_ts)
+                load_rows_parquet(bq, metrics_tbl, stamped_new, REVIEW_METRICS_BQ_SCHEMA, write_disposition="WRITE_APPEND", location=location)
+                metrics_ins += len(uniq_new)
+            inserted += len(uniq_new)
             updated += len(uniq_edits)
 
         _upsert_states(states, now_ts)
@@ -553,6 +559,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--appids", type=str, default=None)
     parser.add_argument("--skip-state-seed", action="store_true")
     parser.add_argument("--skip-metrics", action="store_true")
+    # TEMPORARY: remove after DLC backfill + reviews rebuild
+    parser.add_argument("--staging-backfill", action="store_true", help="TEMPORARY: WRITE_APPEND all reviews to steam_staging.reviews_backfill_staging.")
     parser.add_argument("--env-file", type=Path, default=None)
     parser.add_argument("-v", "--verbose", action="store_true")
     args = parser.parse_args(argv)
@@ -563,7 +571,8 @@ def main(argv: list[str] | None = None) -> int:
         max_pages_per_app=args.max_pages_per_app, target_pages_per_app=args.target_pages_per_app,
         flush_size=args.flush_size, app_limit=args.app_limit, min_reviews=args.min_reviews,
         max_reviews=args.max_reviews, order=args.order, explicit_appids=explicit,
-        skip_state_seed=args.skip_state_seed, skip_metrics=args.skip_metrics, env_file=args.env_file,
+        skip_state_seed=args.skip_state_seed, skip_metrics=args.skip_metrics,
+        staging_backfill=args.staging_backfill, env_file=args.env_file,
     )
     return 0
 
