@@ -1,0 +1,23 @@
+# Secrets & local config
+.env
+.psn_token.json
+*.json.key
+*credentials*.json
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+*.egg-info/
+dist/
+build/
+
+# Local scratch / data exports
+samples/
+media/
+*.parquet
+*.db
+*.sqlite
+*.log
